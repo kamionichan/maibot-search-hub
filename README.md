@@ -7,7 +7,7 @@
 <p align="center">让麦麦会查资料、会读网页、会以图搜图、会找图发图：组合多个搜索来源，读原文、核对后再回答；慢的搜索转到后台不耽误聊天，查到的内容带出处自然接回对话。</p>
 
 <p align="center">
-  插件 ID <code>kamionichan.search_hub</code> · 版本 0.6.1 · 需要 MaiBot 1.3.17 ～ 1.4.x · MIT
+  插件 ID <code>kamionichan.search_hub</code> · 版本 0.6.2 · 需要 MaiBot 1.3.17 ～ 1.4.x · MIT
 </p>
 
 <p align="center">
@@ -235,11 +235,11 @@ WebUI → 插件 → 搜索中枢，配置分四个标签页：
 
 | 项目 | 正式实例 | 测试实例 |
 |---|---|---|
-| MaiBot | 1.4.3（多 Bot 布局） | 1.3.18、1.4.3 |
-| 规划模型（planner） | gemini-3.8-flash | gpt-6.1-sol |
-| 回复模型（replyer） | gemini-3.8-flash | deepseek-v4.1-flash |
-| 核查用的模型（fast_model） | deepseek-v4.1-flash，关闭深度思考 | 未配置，退回 `utils`：deepseek-v4.1-flash，开着深度思考（核查经常超时，正好用来测“只用规则检查”这条路） |
-| 识图模型（vlm） | gemini-3.8-flash | gpt-6.1-sol |
+| MaiBot | 1.4.9（多 Bot 布局） | 1.3.18、1.4.3、1.4.9 |
+| 规划模型（planner） | gemini-4-hydrogen | 1.4.9 上与正式实例相同（另配 deepseek-v4.1-flash 备用）；更早用 gpt-6.1-sol |
+| 回复模型（replyer） | gemini-4-hydrogen | 1.4.9 上用 deepseek-v4.1-flash（关闭深度思考）；更早同左 |
+| 核查用的模型（fast_model） | deepseek-v4.1-flash，关闭深度思考 | 1.4.9 上与正式实例相同；1.4.3 及更早未配置，退回 `utils`：deepseek-v4.1-flash，开着深度思考（核查经常超时，正好用来测“只用规则检查”这条路） |
+| 识图模型（vlm） | gemini-4-hydrogen | 1.4.9 上与正式实例相同；更早用 gpt-6.1-sol |
 | 网络 | 能直接访问境外服务（插件里没有填代理） | 同上 |
 | 已用的来源 | 百度千帆、Exa、博查、Keenable、Tavily、Firecrawl、LangSearch、Serper、SearXNG（自建）；以图搜图用 SauceNAO 及内置引擎 | 同上；Google Lens 只在 camofox 上做过单独测试，SerpApi 没有实测 |
 

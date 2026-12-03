@@ -46,7 +46,6 @@ async def plug(tmp_path: Path):
         logger=SimpleNamespace(warning=lambda *a, **k: None),
     )
     p._ctx = ctx  # type: ignore[attr-defined]
-    type(p).ctx = property(lambda self: self._ctx)  # type: ignore[assignment]
     p._plugin_config_instance = P.HubConfig()  # type: ignore[attr-defined]
     await p.on_load()
     p._providers = [FakeProvider()]
@@ -81,6 +80,10 @@ async def test_grant_strips_forged_identity_and_binds_session(plug):
 async def test_missing_or_reused_grant_rejected(plug):
     res = await plug.search(query="x", stream_id="sess-A")
     assert not res["success"] and "授权" in res["error"]
+    # Q59：拒绝时明确叫模型别再调用（原来写“请重新调用”，授权失效时一轮连试 7 次）
+    assert "不要再调用 search" in res["error"] and "重新调用" not in res["error"]
+    res = await plug.read_source(ref="https://a.test/")
+    assert "不要再调用 read_source" in res["error"] and "重新调用" not in res["error"]
     args = await _grant(plug)
     assert (await plug.search(**args))["success"]
     assert not (await plug.search(**args))["success"]   # 一次性

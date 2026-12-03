@@ -69,7 +69,8 @@ class TraceMoeProvider:
         headers = {"Content-Type": "image/jpeg"}
         if self._key:
             headers["x-trace-key"] = self._key
-        status, data = await _post_bytes(self._http, self.URL + "?anilistInfo", content=jpeg, headers=headers)
+        # cutBorders：自动切掉手机截屏等的黑边再搜（官方文档：只用裁切后的图，不多耗次数）
+        status, data = await _post_bytes(self._http, self.URL + "?anilistInfo&cutBorders", content=jpeg, headers=headers)
         if status != 200 or not isinstance(data, dict):
             msg = data.get("error") if isinstance(data, dict) else ""
             if status == 402:

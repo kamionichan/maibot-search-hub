@@ -57,6 +57,13 @@ IMAGE_INTENTS = ("image_source", "identify_scene", "identify_character", "identi
 FIND_INTENT = "find_image"          # D81：按关键词找图发给对方
 INTENTS = TEXT_INTENTS + (FIND_INTENT,) + IMAGE_INTENTS
 
+# 0.6.2：MaiBot 1.4.4 起，Host 在 after_response Hook 之后、执行前都会按工具参数声明过滤调用参数
+# （src/maisaka/tool_arguments.py、src/core/tooling.py filter_tool_arguments），没声明的 _hub_grant 会被删掉，
+# 每次搜索都“缺少本轮授权”。所以把它声明成可选参数；说明里写明由插件填写，模型填了也会在签发时被覆盖。
+# 只声明这一个字段：stream_id 等身份字段仍不声明，Host 照样会把模型伪造的值过滤掉。
+GRANT_PARAM = ToolParameterInfo(name=GRANT_FIELD, param_type=ToolParamType.STRING, required=False,
+                                description="插件内部使用，由插件自动填写；不要填")
+
 
 def _warm_jieba() -> None:
     try:
@@ -218,7 +225,34 @@ def _owned(name: Any) -> bool:
         name.startswith(_RENAMED_PREFIX) and name[len(_RENAMED_PREFIX):] in OWNED_TOOLS))
 
 
-PLUGIN_VERSION = "0.6.1"
+# read_source 的参数别名（0.5.3：模型会照别的读取工具的习惯写 source 等）。只在工具里归一：MaiBot 1.4.4 起 Host 会按声明
+# 删掉别名，这时别名到不了工具，模型会收到“网址只能填在 ref 里”的失败提示（能否改对重试取决于模型）（D97：不在签发时改写，
+# 因为签发时分不清这一轮的 read_source 是不是本插件的，改写会删掉同名别家工具的正式参数，R69-02、R70-02）
+_REF_ALIASES = ("source", "url", "link", "sn", "id", "target")
+_FOCUS_ALIASES = ("query", "keywords", "question")
+
+
+def _canon_read_args(args: dict[str, Any]) -> dict[str, Any]:
+    out = dict(args)
+    if not str(out.get("ref") or "").strip():
+        for alias in _REF_ALIASES:
+            v = out.get(alias)
+            if isinstance(v, (str, int)) and str(v).strip():
+                ref = str(v).strip()
+                out["ref"] = "S" + ref if alias == "sn" and ref.isdigit() else ref
+                break
+    if not str(out.get("focus") or "").strip():
+        for alias in _FOCUS_ALIASES:
+            v = out.get(alias)
+            if isinstance(v, str) and v.strip():
+                out["focus"] = v.strip()
+                break
+    for alias in _REF_ALIASES + _FOCUS_ALIASES:
+        out.pop(alias, None)
+    return out
+
+
+PLUGIN_VERSION = "0.6.2"
 KEYED_SOURCES = ("langsearch", "bocha", "baidu", "qwen", "exa", "brave", "parallel", "linkup", "firecrawl", "serper", "perplexity")
 
 
@@ -723,6 +757,7 @@ class SearchHubPlugin(MaiBotPlugin):
                               description=("可选：点名来源（keenable / tavily / searxng / bocha / baidu / qwen / exa / brave / "
                                            "parallel / linkup / firecrawl / serper / perplexity / host_web）。"
                                            "只能点已启用的；一般留空，由插件选择")),
+            GRANT_PARAM,
         ],
         visibility="visible",
         timeout_ms=60000,
@@ -737,7 +772,8 @@ class SearchHubPlugin(MaiBotPlugin):
                            provider: str = "", image: str = "", image_index: Any = 0, **kwargs: Any) -> dict:
         grant = self.grants.consume(kwargs.get(GRANT_FIELD), TOOL)
         if grant is None:
-            return {"success": False, "error": "搜索未获授权（缺少本轮授权），已拒绝。请重新调用 search。"}
+            # Q59：原来写“请重新调用”，授权失效时模型一轮连试 7 次。改为明确不要重试
+            return {"success": False, "error": "搜索未获授权（缺少本轮授权），已拒绝。本轮搜索用不了，不要再调用 search，按已知信息回答。"}
         cfg: HubConfig = self.config  # type: ignore[assignment]
         if not cfg.plugin.enabled:
             return {"success": False, "error": "搜索中枢已停用"}
@@ -981,32 +1017,20 @@ class SearchHubPlugin(MaiBotPlugin):
                               description="S 编号（如 S3）或 http/https 网址"),
             ToolParameterInfo(name="focus", param_type=ToolParamType.STRING, required=False, default="",
                               description="关心的内容，例如“新角色 上线日期”；留空返回开头部分"),
+            GRANT_PARAM,
         ],
         visibility="visible",
         timeout_ms=45000,
     )
     async def read_source(self, ref: str = "", focus: str = "", **kwargs: Any) -> dict:
-        # 0.5.3：生产中模型把参数写成了 source（别的读取工具的习惯），ref 为空直接失败。常见别名都接受
-        if not str(ref or "").strip():
-            for alias in ("source", "url", "link", "sn", "id", "target"):
-                v = kwargs.pop(alias, None)
-                if isinstance(v, (str, int)) and str(v).strip():
-                    ref = str(v).strip()
-                    if alias == "sn" and ref.isdigit():
-                        ref = "S" + ref
-                    break
-        if not str(focus or "").strip():
-            for alias in ("query", "keywords", "question"):
-                v = kwargs.pop(alias, None)
-                if isinstance(v, str) and v.strip():
-                    focus = v.strip()
-                    break
-        return self._fix_names(await self._read_impl(ref, focus, **kwargs))
+        # 0.5.3：生产中模型把参数写成了 source（别的读取工具的习惯），ref 为空直接失败。常见别名都接受（_canon_read_args）
+        args = _canon_read_args({**kwargs, "ref": ref, "focus": focus})
+        return self._fix_names(await self._read_impl(**args))
 
     async def _read_impl(self, ref: str = "", focus: str = "", **kwargs: Any) -> dict:
         grant = self.grants.consume(kwargs.get(GRANT_FIELD), READ_TOOL)
         if grant is None:
-            return {"success": False, "error": "读取未获授权（缺少本轮授权），已拒绝。请重新调用 read_source。"}
+            return {"success": False, "error": "读取未获授权（缺少本轮授权），已拒绝。本轮读原文用不了，不要再调用 read_source，用已有资料回答。"}
         cfg: HubConfig = self.config  # type: ignore[assignment]
         if not cfg.plugin.enabled or not cfg.read.enabled:
             return {"success": False, "error": "网页读取已停用"}
@@ -1024,6 +1048,11 @@ class SearchHubPlugin(MaiBotPlugin):
             url = entry["url"]
         elif re.match(r"https?://", ref, re.I):
             url = ref
+        elif not ref:
+            # 1.4.4 起 Host 按声明删参数：模型写 url/source 等别名时到这里 ref 为空（D97）。明确告诉模型参数名，让它能改对重试
+            return {"success": False, "error": cards.page_failure(
+                "", "没有收到 ref 参数。要读的网址或 S 编号只能填在 ref 里（不要用 url、source、link 等别的参数名），"
+                    "可以改用 ref 再调用一次 read_source")}
         else:
             return {"success": False, "error": cards.page_failure(ref, "ref 要填 S 编号或 http/https 网址")}
         turn = self._turn_marks.get(grant.session_id, "")

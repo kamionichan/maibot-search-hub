@@ -91,7 +91,7 @@ async def test_tracemoe_mapping_dedup_and_adult_filter():
         return httpx.Response(200, json=TRACE_OK)
 
     hits = await TraceMoeProvider(http_with(h)).search_image(b"\xff\xd8jpeg", max_results=3)
-    assert seen["url"].endswith("/search?anilistInfo") and seen["ct"] == "image/jpeg" and seen["n"] == 6
+    assert seen["url"].endswith("/search?anilistInfo&cutBorders") and seen["ct"] == "image/jpeg" and seen["n"] == 6
     assert [x.level for x in hits] == ["hit", "weak"]                   # 去重 + 成人向过滤
     assert hits[0].title == "請問您今天要來點兔子嗎？？" and "第 1 集" in hits[0].snippet and "4:39" in hits[0].snippet
     adult = await TraceMoeProvider(http_with(h), allow_adult=True).search_image(b"x", max_results=3)

@@ -102,9 +102,13 @@ class TavilyProvider:
             label="Tavily" + ("" if self._key else "（keyless）"),
         )
 
-    async def search(self, query: str, *, max_results: int) -> list[Hit]:
+    TIME_RANGE = {"today": "day", "recent": "month"}   # 与其他来源相同：today 一天、recent 一个月
+
+    async def search(self, query: str, *, max_results: int, freshness: str = "any") -> list[Hit]:
         body = {"query": query[:400], "max_results": max_results, "include_published_date": True,
                 "search_depth": "basic"}
+        if freshness in self.TIME_RANGE:
+            body["time_range"] = self.TIME_RANGE[freshness]
         headers = {"Authorization": f"Bearer {self._key}"} if self._key else {"X-Tavily-Access-Mode": "keyless"}
         data = await self._http.post_json(self.URL, body, headers=headers)
         try:

@@ -203,7 +203,6 @@ async def test_f06_enrich_respects_read_enabled(tmp_path):
     ctx = SimpleNamespace(paths=SimpleNamespace(data_dir=tmp_path), send=None, maisaka=None,
                           logger=SimpleNamespace(warning=lambda *a, **k: None))
     p._ctx = ctx  # type: ignore[attr-defined]
-    type(p).ctx = property(lambda self: self._ctx)  # type: ignore[assignment]
     p._plugin_config_instance = P.HubConfig()  # type: ignore[attr-defined]
     await p.on_load()
     chain = FakeChain()
@@ -305,7 +304,6 @@ async def test_f11_subagent_tools_not_hidden(tmp_path):
     ctx = SimpleNamespace(paths=SimpleNamespace(data_dir=tmp_path), send=None, maisaka=None,
                           logger=SimpleNamespace(warning=lambda *a, **k: None))
     p._ctx = ctx  # type: ignore[attr-defined]
-    type(p).ctx = property(lambda self: self._ctx)  # type: ignore[assignment]
     p._plugin_config_instance = P.HubConfig()  # type: ignore[attr-defined]
     await p.on_load()
     out = await p.hub_context(items=[], tool_definitions=[_t("search"), _t("web_fetch")], session_id="s")
@@ -349,7 +347,6 @@ async def test_f09_passive_replyer_planner_detected(tmp_path):
     ctx = SimpleNamespace(paths=SimpleNamespace(data_dir=tmp_path), send=None, maisaka=None,
                           logger=SimpleNamespace(warning=lambda *a, **k: None))
     p._ctx = ctx  # type: ignore[attr-defined]
-    type(p).ctx = property(lambda self: self._ctx)  # type: ignore[assignment]
     p._plugin_config_instance = P.HubConfig()  # type: ignore[attr-defined]
     await p.on_load()
     await p.hub_context(items=[], tool_definitions=[_t("stop"), _t("wait"), _t("tool_search"), _t("search")], session_id="s")
@@ -419,7 +416,6 @@ async def test_053_key_change_clears_cooldown(tmp_path):
     ctx = SimpleNamespace(paths=SimpleNamespace(data_dir=tmp_path), send=None, maisaka=None,
                           logger=SimpleNamespace(warning=lambda *a, **k: None))
     p._ctx = ctx  # type: ignore[attr-defined]
-    type(p).ctx = property(lambda self: self._ctx)  # type: ignore[assignment]
     cfg = P.HubConfig()
     cfg.sources.keenable.api_key = "wrong-value-from-autofill"
     p._plugin_config_instance = cfg  # type: ignore[attr-defined]
@@ -456,7 +452,6 @@ async def test_053_evidence_marks_used(tmp_path):
     ctx = SimpleNamespace(paths=SimpleNamespace(data_dir=tmp_path), send=None, maisaka=None,
                           logger=SimpleNamespace(warning=lambda *a, **k: None))
     p._ctx = ctx  # type: ignore[attr-defined]
-    type(p).ctx = property(lambda self: self._ctx)  # type: ignore[assignment]
     p._plugin_config_instance = P.HubConfig()  # type: ignore[attr-defined]
     await p.on_load()
     p.ledger.record("s", rrf_merge([("a", "a", 1, hits("a", 2))]))

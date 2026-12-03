@@ -305,7 +305,6 @@ async def plug(tmp_path):
     ctx = SimpleNamespace(paths=SimpleNamespace(data_dir=tmp_path), send=None, maisaka=None,
                           logger=SimpleNamespace(warning=lambda *a, **k: None))
     p._ctx = ctx  # type: ignore[attr-defined]
-    type(p).ctx = property(lambda self: self._ctx)  # type: ignore[assignment]
     p._plugin_config_instance = P.HubConfig()  # type: ignore[attr-defined]
     await p.on_load()
     p._providers = [Prov()]

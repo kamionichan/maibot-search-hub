@@ -125,6 +125,22 @@ async def test_keenable_and_tavily_parsing():
     await http.aclose()
 
 
+async def test_tavily_time_range_follows_freshness():
+    """问“最新/今天”时 Tavily 也按时间筛（与 Brave、Serper 相同：today 一天、recent 一个月）；不限时不带。"""
+    bodies = []
+
+    def handler(req: httpx.Request):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json={"results": []})
+
+    http = _http(handler)
+    for f in ("any", "recent", "today"):
+        await TavilyProvider(http).search("x", max_results=3, freshness=f)
+    await http.aclose()
+    assert "time_range" not in bodies[0]                     # R69-04：不限时是不带这个字段，不是带 null
+    assert [b.get("time_range") for b in bodies[1:]] == ["month", "day"]
+
+
 async def test_tavily_keyless_limit_text_is_rejected():
     http = _http(lambda r: httpx.Response(200, json={"message": "You have hit the keyless limit..."}))
     with pytest.raises(SourceError) as ei:

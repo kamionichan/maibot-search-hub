@@ -1,6 +1,6 @@
 {
   "manifest_version": 2,
-  "version": "0.6.1",
+  "version": "0.6.2",
   "name": "MaiBot 搜索中枢",
   "description": "文字搜索与以图搜图：自动组合多个搜索来源，截图可认番剧、角色和出处；长搜索转后台不占用聊天，结果带编号自然接回对话。",
   "author": {"name": "kamionichan", "url": "https://github.com/kamionichan"},
@@ -12,7 +12,7 @@
   "i18n": {"default_locale": "zh_CN"},
   "id": "kamionichan.search_hub",
   "dependencies": [
-    {"type": "python_package", "name": "httpx", "version_spec": ">=0.28.1,<0.29"}
+    {"type": "python_package", "name": "httpx", "version_spec": ">=0.28.1,<0.30"}
   ],
   "display": {"icon": {"type": "local", "value": "icon.svg", "fallback": "search", "background": "#4f7cff"}},
   "changelog": "CHANGELOG.md"
