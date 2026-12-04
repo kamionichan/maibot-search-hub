@@ -12,6 +12,12 @@
 
 安装包不内嵌 PicImageSearch、lxml、pyquery，也不依赖它们；只使用 Host 自带的 httpx、Pillow、jieba 和 maibot-plugin-sdk。
 
+## 调用的公开接口（不含移植代码）
+
+| 本插件文件 | 接口 | 说明 |
+|---|---|---|
+| `hub/share.py` | B 站 `api.bilibili.com/x/web-interface/view`、`x/tag/archive/tags`；X 官方 oEmbed `publish.x.com/oembed` | 公开、免登录的接口；只取公开展示的字段 |
+
 ## maibot-picimagesearch / picimagesearch-api MIT 许可原文
 
 ```

@@ -138,7 +138,7 @@ class Camo:
     def __init__(self, *, blocked=False, results=None, auth=None):
         self.blocked, self.auth, self.calls, self.uploaded = blocked, auth, [], None
         self.results = results if results is not None else [
-            ["Smoggy 去 BLG - 什么值得买", "https://www.google.com/goto?url=AAA", "什么值得买", "https://encrypted-tbn0.gstatic.com/t"],
+            ["某选手转会 - 什么值得买", "https://www.google.com/goto?url=AAA", "什么值得买", "https://encrypted-tbn0.gstatic.com/t"],
             ["官方 X", "https://www.google.com/goto?url=BBB", "X", ""],
         ]
         self.real = {"AAA": "https://post.smzdm.com/p/1", "BBB": "https://www.google.com/still-google"}

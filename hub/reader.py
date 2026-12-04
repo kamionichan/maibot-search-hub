@@ -14,6 +14,7 @@ import html
 import ipaddress
 import re
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from socket import SOCK_STREAM
 from typing import Any, Awaitable, Callable, Sequence
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -36,6 +37,13 @@ class Page:
     title: str
     text: str
     via: str          # host_web / fetch_url / builtin
+
+
+@dataclass
+class Reroute:
+    """专门读取（share.ShareReader）读不了、但知道该读哪个干净网址时返回：读取链改读这个网址（R71-03：
+    短链展开后、视频接口被限流时，不再拿原短链重新展开、带上分享追踪参数）。"""
+    url: str
 
 
 class Rejected(SourceError):
@@ -117,11 +125,78 @@ _BLOCK = re.compile(r"</?(p|div|br|li|ul|ol|h[1-6]|tr|table|section|article|head
 _TAG = re.compile(r"<[^>]+>")
 _TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.S | re.I)
 _MAIN = re.compile(r"<(article|main)\b[^>]*>(.*?)</\1\s*>", re.S | re.I)
+# <head> 里能出现的标签；遇到别的开始标签或正文文字说明已经进了正文（HTML 解析规则：省略 </head><body> 时也是这样）
+_HEAD_TAGS = frozenset({"html", "head", "title", "meta", "link", "style", "script", "noscript", "base", "template",
+                        "basefont", "bgsound"})
+# 里面的内容不算头部、也不让头部结束（R73-06：<template> 里的卡片、<noscript> 里的统计像素）
+_SKIP_TAGS = frozenset({"template", "noscript"})
+_TEXT_TAGS = frozenset({"title", "script", "style"})
+_BLANK = re.compile(r"[\s\ufeff\u200b-\u200d\u2060]+")
+
+
+class _OgTitle(HTMLParser):
+    """公众号等页面 <title> 为空，标题只在 og:title 里（2026-12-04 试查）。用标准库按属性名取值（R71-08：
+    以前用正则，等号两边有空格、属性顺序不同、引号里有“>”时取不到）。头部在哪里结束也由解析器按真实标签判断
+    （R72-08：注释、脚本字符串、属性值里出现“<body>”“</head>”不算）。<template>、<noscript> 里的内容跳过
+    （R73-06）；头部里出现正文文字也算头部结束。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.title = ""
+        self.done = False
+        self._skip: list[str] = []   # 还没关上的 <template>/<noscript>（按标签名记，R74-06）
+        self._text = ""              # 在 <title>/<script>/<style> 里：里面的文字不是正文
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self.done:
+            return
+        if tag in _SKIP_TAGS:
+            self._skip.append(tag)
+        elif self._skip:
+            return
+        elif tag not in _HEAD_TAGS:
+            self.done = True
+        elif tag in _TEXT_TAGS:
+            self._text = tag
+        elif tag == "meta":
+            a = {k.lower(): (v or "") for k, v in attrs}
+            if (a.get("property") or a.get("name") or "").strip().lower() == "og:title" and a.get("content", "").strip():
+                self.title = a["content"].strip()
+                self.done = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in _SKIP_TAGS:
+            # R74-06：只关对应的那层；外层先关时把里面没关的一起关掉；没打开过的闭标签不理
+            if tag in self._skip:
+                del self._skip[len(self._skip) - 1 - self._skip[::-1].index(tag):]
+        elif tag == self._text:
+            self._text = ""
+        elif tag == "head" and not self._skip:
+            self.done = True
+
+    def handle_data(self, data: str) -> None:
+        # BOM、零宽空格不算正文文字（有的网站开头带 BOM）
+        if not self.done and not self._skip and not self._text and _BLANK.sub("", data):
+            self.done = True
+
+
+def _og_title(raw: str) -> str:
+    p = _OgTitle()
+    try:
+        for i in range(0, min(len(raw), 200_000), 8192):     # 分段喂，头部结束就停
+            p.feed(raw[i: i + 8192])
+            if p.done:
+                break
+    except Exception:  # noqa: BLE001 - 解析不了就当没有
+        return ""
+    return p.title
 
 
 def html_to_text(raw: str) -> tuple[str, str]:
     m = _TITLE.search(raw)
     title = html.unescape(_TAG.sub("", m.group(1))).strip() if m else ""
+    if not title:
+        title = _og_title(raw)
     body = _COMMENT.sub(" ", raw)
     mains = _MAIN.findall(body)
     if mains:
@@ -319,15 +394,19 @@ class PageGone(SourceError):
 
 class ReadChain:
     """D3：Host web.fetch → fetch-url API → 内置读取器。前一级不可用（未配置/未安装）时才往下走。
-    D72 补充：任何一级明确报告 404/410 时直接结束（换读取方式访问的还是同一个网址），并抛出 PageGone。"""
+    D72 补充：任何一级明确报告 404/410 时直接结束（换读取方式访问的还是同一个网址），并抛出 PageGone。
+    D100：最前面加“专门读取”（share.ShareReader：B 站视频、X 帖子走公开接口）；它返回 None 时照常往下走，
+    返回 Reroute 时改读那个去掉追踪参数的网址（R71-03）。"""
 
     FETCH_URL_API = "com.0-hz.fetch-url.fetch_url"
 
-    def __init__(self, ctx: Any, builtin: BuiltinReader, *, use_host: bool = True, use_fetch_url: bool = True) -> None:
+    def __init__(self, ctx: Any, builtin: BuiltinReader, *, use_host: bool = True, use_fetch_url: bool = True,
+                 share: Any = None) -> None:
         self._ctx = ctx
         self._builtin = builtin
         self._use_host = use_host
         self._use_fetch_url = use_fetch_url
+        self._share = share
         self._host_off_until = 0.0
         self._fetch_url_off_until = 0.0
 
@@ -336,6 +415,21 @@ class ReadChain:
 
         # 先做一次公网校验：无论走哪一级，都不让模型借插件去读内网地址
         await validate_public_url(url, self._builtin.resolver)
+        if self._share is not None:
+            try:
+                page = await self._share.read(url)
+            except SourceError as err:
+                if err.status in (404, 410):
+                    raise PageGone(Outcome.REJECTED, f"{err.message}（HTTP 404）", status=404) from None
+                page = None
+            except Exception:  # noqa: BLE001 - 专门读取出错不影响原有读取
+                page = None
+            if isinstance(page, Reroute):
+                if page.url != url:
+                    await validate_public_url(page.url, self._builtin.resolver)
+                url = page.url
+            elif page is not None:
+                return page
         errors: list[str] = []
         now = time.monotonic()
         if self._use_host and now >= self._host_off_until:

@@ -36,6 +36,7 @@ from .hub.sources import (BaiduProvider, BochaProvider, LangSearchProvider, Brav
                           LinkupProvider, ParallelProvider, PerplexityProvider, QwenSearchProvider, SearxngProvider,
                           SerperProvider)
 from .hub.reader import BuiltinReader, ReadChain, excerpt, read_failure_reason
+from .hub.share import ShareReader
 from .hub.image import ImageInputError, fetch_message_image, fetch_url_image, prepare_image
 from .hub.image_exec import ImageExecutor, make_image_plan, run_image_cpu
 from .hub.image_sources import AnimeTraceProvider, SauceNaoProvider, TraceMoeProvider
@@ -252,7 +253,7 @@ def _canon_read_args(args: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-PLUGIN_VERSION = "0.6.2"
+PLUGIN_VERSION = "0.6.3"
 KEYED_SOURCES = ("langsearch", "bocha", "baidu", "qwen", "exa", "brave", "parallel", "linkup", "firecrawl", "serper", "perplexity")
 
 
@@ -532,8 +533,9 @@ class SearchHubPlugin(MaiBotPlugin):
         # F02：读取器用独立的、不保持连接的客户端（见 BuiltinReader 说明）
         builtin = BuiltinReader.create(proxy=cfg.search.proxy.strip(), timeout=cfg.read.timeout_seconds)
         self._builtin = builtin
+        share = ShareReader(self._http, links=cfg.read.share_api)
         self._reader = ReadChain(self.ctx, builtin, use_host=cfg.read.use_host_fetch,
-                                 use_fetch_url=cfg.read.use_fetch_url_plugin)
+                                 use_fetch_url=cfg.read.use_fetch_url_plugin, share=share)
         co = cfg.coexist
         self._policy = coexist.CoexistPolicy(mode_value(co.host_tools_mode), mode_value(co.other_tools_mode),
                                              coexist.split_names(co.extra_tools), coexist.split_names(co.ignore_tools))

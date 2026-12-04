@@ -52,7 +52,7 @@ def test_rule_stale_by_window_and_year():
 
 def test_rule_no_time_need_does_not_mark_old_stale():
     """没有时间要求时，旧文章不算过时（问历史、问梗都很正常）。"""
-    c = rule_check("蚁人去哪了 梗", TimeNeed(), title="蚁人去哪了是什么梗", snippet="出自复联", body=None,
+    c = rule_check("某电影台词 梗", TimeNeed(), title="某电影台词是什么梗", snippet="出自某电影", body=None,
                    published_at="2019-05-01", now=NOW)
     assert c.verdict == ""
 
@@ -65,7 +65,7 @@ def test_rule_page_date_from_body():
 
 
 def test_rule_off_topic():
-    c = rule_check("鬼脑 是什么", TimeNeed(), title="天气预报", snippet="明天多云", body=None, published_at=None, now=NOW)
+    c = rule_check("某个梗 是什么", TimeNeed(), title="天气预报", snippet="明天多云", body=None, published_at=None, now=NOW)
     assert c.verdict == verify.OFF
 
 
@@ -423,7 +423,7 @@ def test_future_year_in_query_does_not_mark_today_stale():
     """“2026 11月 … 2027”：问的是下赛季，2027 不能当发布日期下限，否则今天的新闻全判过时。"""
     need = time_need("EDG 无畏契约 2026 11月 解散 离队 官方 公告 2027", "", "recent", "news", NOW)
     assert need.year == 2026
-    c = rule_check("EDG 无畏契约 解散", need, title="EDG冠军班底彻底散伙", snippet="EDG 解散", body=None,
+    c = rule_check("EDG 分部 解散", need, title="EDG 冠军班底散伙", snippet="EDG 解散", body=None,
                    published_at="2026-11-06T18:26:00+08:00", now=NOW)
     assert c.verdict == ""
     assert time_need("2027 新番", "", "any", "auto", NOW).year is None
@@ -465,16 +465,16 @@ async def test_verify_falls_back_to_utils_when_task_missing(plug):
 
 
 
-# ---------------- D80：R6 实测（2026-11-09 正式实例 J62/J63） ----------------
+# ---------------- D80：只加了年份、调换词序的重复搜索（R6 实测发现） ----------------
 def test_similar_query_detects_rephrase_with_year():
     import plugin as P
     # 只加了年份、调换词序：拦
-    assert P._similar_query("彩虹六号围攻 最新版本 更新内容 赛季", "彩虹六号围攻 最新版本 2024 更新内容")
+    assert P._similar_query("某射击游戏 最新版本 更新内容 赛季", "某射击游戏 最新版本 2024 更新内容")
     assert P._similar_query("Steam Deck OLED battery replacement", "Steam Deck OLED battery replacement 2026")
     # R61-07：多了新词就放行
     assert not P._similar_query("Steam Deck OLED battery replacement", "Steam Deck OLED screen replacement")
     assert not P._similar_query("原神 4.8 剧情", "原神 4.8 兑换码")
-    assert not P._similar_query("彩虹六号围攻 最新版本 更新内容", "原神 最新版本 角色")
+    assert not P._similar_query("某射击游戏 最新版本 更新内容", "原神 最新版本 角色")
     assert not P._similar_query("python", "rust")
 
 
@@ -482,13 +482,13 @@ async def test_rephrased_search_while_running_is_not_sent(plug):
     from test_plugin import FakeProvider
     plug._providers = [FakeProvider(delay=3.0)]
     plug.config.search.sync_window_seconds = 1.0
-    r1 = await plug.search(**await _grant(plug, args={"query": "彩虹六号围攻 最新版本 更新内容 赛季"}))
+    r1 = await plug.search(**await _grant(plug, args={"query": "某射击游戏 最新版本 更新内容 赛季"}))
     assert "已转为后台任务" in r1["content"]
-    r2 = await plug.search(**await _grant(plug, args={"query": "彩虹六号围攻 更新内容 2024 最新版本", "depth": "quick"}))
+    r2 = await plug.search(**await _grant(plug, args={"query": "某射击游戏 更新内容 2024 最新版本", "depth": "quick"}))
     assert r2["success"] and "没有重复发起" in r2["content"] and "不要在搜索词里自己加年份" in r2["content"]
     assert len(plug.jobs.active("sess-A")) == 1
     # deep 档视为有意补查，放行
-    r3 = await plug.search(**await _grant(plug, args={"query": "彩虹六号围攻 最新赛季 更新内容 对比", "depth": "deep"}))
+    r3 = await plug.search(**await _grant(plug, args={"query": "某射击游戏 最新赛季 更新内容 对比", "depth": "deep"}))
     assert "没有重复发起" not in (r3.get("content") or "")
 
 
@@ -519,9 +519,9 @@ def test_review_line_all_stale():
 
 
 
-# ---------------- D82：正式实例 J73（个人账号发的“官方解散公告”被当成官宣） ----------------
+# ---------------- D82：个人账号发的“官方解散公告”不能当成官宣（示例为编的） ----------------
 def test_prompt_mentions_unofficial_publisher_and_conflict():
-    p = verify.build_prompt("EDG 解散", "", "", TimeNeed(), "2026-11-09", [(1, "解散公告", "sina.cn", "2026-08-11", "x")])
+    p = verify.build_prompt("某战队 解散", "", "", TimeNeed(), "2026-11-09", [(1, "解散公告", "weibo.example", "2026-08-11", "x")])
     assert "发布者不是官方" in p and '"conflict"' in p
 
 
@@ -537,7 +537,7 @@ def test_conflict_downgrades_direct():
 async def test_conflict_card_says_no_conclusion(plug):
     reply = json.dumps({"items": [{"sn": 4, "v": "direct", "r": "官宣重组"}, {"sn": 3, "v": "partial", "r": "爆料"}],
                         "conflict": True, "gap": "官方公告与爆料矛盾"}, ensure_ascii=False)
-    res = await _edg_search(plug, FakeLLM(reply))
+    res = await _edg_search(plug, FakeLLM(reply), goal="群友问某战队是不是要解散", query="某战队 解散")
     c = res["content"]
     assert "说法互相矛盾" in c and "不要下定论" in c and "直接回答了问题" not in c
     tr = json.loads(plug.ledger._db.execute("SELECT review FROM trace").fetchone()[0])

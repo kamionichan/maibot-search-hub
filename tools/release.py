@@ -76,16 +76,28 @@ def scan(paths: dict[str, bytes]) -> list[str]:
     return problems
 
 
+def changelog_text() -> str:
+    return (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+
+
 def changelog_section(version: str) -> str:
-    text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    m = re.search(rf"^## {re.escape(version)}\b.*?$(.*?)(?=^## |\Z)", text, re.M | re.S)
+    text = changelog_text()
+    m = re.search(rf"^## {re.escape(version)}(?![\w.]).*?$(.*?)(?=^## |\Z)", text, re.M | re.S)
     if not m:
         raise ValueError(f"CHANGELOG.md 里没有 {version} 这一段")
     return m.group(1).strip()
 
 
-def check() -> list[str]:
-    """返回问题列表；为空表示可以发布。"""
+def unreleased_heading(changelog: str, version: str) -> bool:
+    """CHANGELOG 里这一版的标题还写着“未发布”。"""
+    # (?![\w.])：\b 会把 9.9 当成 9.9.9 标题的前缀（D101 单测发现；changelog_section 同样改）
+    head = re.search(rf"^## {re.escape(version)}(?![\w.]).*$", changelog, re.M)
+    return bool(head and "未发布" in head.group(0))
+
+
+def check(*, release: bool = False) -> list[str]:
+    """返回问题列表；为空表示可以发布。release=True（命令行 check、stage）时还要求 CHANGELOG 标题已写发布日期——
+    开发中标题写“未发布”是正常的，单测按 release=False 调用。"""
     problems: list[str] = []
     v = build_zip.version()
     m = json.loads((ROOT / "_manifest.json").read_text(encoding="utf-8"))
@@ -95,6 +107,9 @@ def check() -> list[str]:
         changelog_section(v)
     except ValueError as e:
         problems.append(str(e))
+    # 0.6.2 发布时标题还写着“（未发布）”，随安装包和 Tag 一起发了出去（D99）。只在真正发布时检查（D101）
+    if release and unreleased_heading(changelog_text(), v):
+        problems.append(f"CHANGELOG.md 的 {v} 标题还写着“未发布”，改成发布日期")
     repo = (m.get("urls") or {}).get("repository", "")
     if not re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+", repo):
         problems.append(f"manifest urls.repository 必须是公开 GitHub 地址（不带 .git）：{repo}")
@@ -135,9 +150,9 @@ def check_dest(dest: Path) -> Path:
     return real
 
 
-def stage(dest: Path) -> None:
+def stage(dest: Path, *, release: bool = True) -> None:
     dest = check_dest(dest)
-    problems = check()
+    problems = check(release=release)
     if problems:
         raise SystemExit("发布检查没通过，未复制任何文件：\n  " + "\n  ".join(problems))
     dest.mkdir(parents=True, exist_ok=True)
@@ -180,7 +195,7 @@ def stage(dest: Path) -> None:
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "check"
     if cmd == "check":
-        ps = check()
+        ps = check(release=True)
         if ps:
             print("发布检查没通过：\n  " + "\n  ".join(ps))
             raise SystemExit(1)

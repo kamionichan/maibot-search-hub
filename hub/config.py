@@ -243,6 +243,9 @@ class ReadSection(PluginConfigBase):
     enabled: bool = F(True, "允许读取网页原文")
     use_host_fetch: bool = F(True, "优先用麦麦联网服务读取", "需要麦麦已配置联网服务")
     use_fetch_url_plugin: bool = F(True, "其次用 fetch-url 插件读取", "装了 fetch-url 插件时生效")
+    share_api: bool = F(True, "B 站视频、X 帖子用公开接口读取",
+                        "B 站视频取标题、简介、标签（b23.tv 短链也行），X（推特）帖子取正文；会访问 api.bilibili.com、"
+                        "publish.x.com。比按网页读干净；接口用不了时照常按网页读。关掉就一律按网页读")
     timeout_seconds: float = F(15.0, "单次读取超时（秒）", ge=3.0, le=60.0)
     excerpt_chars: int = F(2200, "每次最多返回（字）", ge=500, le=2800)
     max_reads_per_turn: int = F(4, "每个问题最多读取（篇）", "超过后提示麦麦先用已有资料回答", ge=1, le=20)
@@ -356,7 +359,7 @@ RARE_FIELDS: frozenset[tuple[str, str]] = frozenset({
     ("image", "find_count"),
     ("image", "tracemoe_key"), ("image", "animetrace_model"), ("image", "web_engines"), ("image", "verify_dhash"),
     ("image", "serpapi_daily_limit"),
-    ("read", "use_host_fetch"), ("read", "use_fetch_url_plugin"), ("read", "excerpt_chars"),
+    ("read", "use_host_fetch"), ("read", "use_fetch_url_plugin"), ("read", "share_api"), ("read", "excerpt_chars"),
     ("read", "max_reads_per_turn"), ("read", "page_cache_minutes"),
     ("verify", "timeout_seconds"), ("reply", "evidence_window_minutes"),
     ("storage", "trace_keep_days"), ("storage", "per_session_entries"),

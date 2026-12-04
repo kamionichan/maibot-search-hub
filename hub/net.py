@@ -322,6 +322,27 @@ class Http:
         return await self._request("GET", url, params=params, headers=headers, read_timeout=read_timeout,
                                    quota_codes=quota_codes)
 
+    async def redirect_target(self, url: str, *, read_timeout: float = 8.0) -> str | None:
+        """GET 一次、不跟随跳转、不读响应体：3xx 时返回 Location（可能是相对地址）；2xx 没有跳转时返回 None；
+        404/410 抛 REJECTED（status 为原状态码）；其他错误状态（403、429、5xx 等）按 classify_status 抛出（R71-04：
+        以前和“没有跳转”一样返回 None，调用方没法冷却）。只用于固定的短链域名（b23.tv）；调用方只解析返回的地址。"""
+        try:
+            async with self._client.stream("GET", url, timeout=httpx.Timeout(connect=5.0, read=read_timeout,
+                                                                              write=10.0, pool=5.0)) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    return resp.headers.get("location") or None
+                if resp.status_code in (404, 410):
+                    raise SourceError(Outcome.REJECTED, f"HTTP {resp.status_code}", status=resp.status_code)
+                if not resp.is_success:
+                    raise classify_status(resp)
+                return None
+        except SourceError:
+            raise
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise classify_exception(exc) from None
+
     async def _request(self, method: str, url: str, *, json_body: dict[str, Any] | None = None,
                        params: dict[str, Any] | None = None, headers: dict[str, str] | None = None,
                        read_timeout: float = 20.0, quota_codes: frozenset[int] = frozenset()) -> Any:
