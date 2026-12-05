@@ -10,13 +10,14 @@
   读取链（R72-04：参数里有内容定位，不能删）；短链服务出错或冷却时，把去掉查询串的短链交给读取链，读取链会跟随
   跳转并带上目标里的参数——这两种情况和 0.6.2 一样（R72-03，写进 README）。
 - X 推文：官方 oEmbed（`publish.x.com/oembed`，原 publish.twitter.com），取作者与正文（公开，免登录）。
+- 拼音缩写候选（abbrev.py）的条目网址也在这里读：read_source 读那条结果时重新查一次词库。
 
 接口不通、被限流时：B 站视频和 X 帖子改按去掉追踪参数的网址交给读取链（Reroute，R71-03），不再用原网址；
 短链服务本身出错时按去掉查询串的短链交给读取链。各类接口出错后 10 分钟内不再试，短链和视频接口分开计（R71-04）。
 明确“不存在”时抛 SourceError(status=404)，读取链据此结束。
 
 不做：抖音（正文要签名接口，属于绕过站点限制）、萌娘百科接口（匿名调用被关）。
-只访问固定的几个域名（b23.tv、api.bilibili.com、publish.x.com），走插件的 HTTP 代理设置。
+只访问固定的几个域名（b23.tv、api.bilibili.com、publish.x.com、lab.magiconch.com），走插件的 HTTP 代理设置。
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlsplit
 
+from . import abbrev
 from .net import Outcome, SourceError
 from .reader import UA, Page, Reroute
 
@@ -48,7 +50,7 @@ _CN = timezone(timedelta(hours=8))
 
 
 def kind_of(url: str) -> str:
-    """返回 bili / x / b23（短链，需先展开）/ 空串（不是专门处理的链接）。"""
+    """返回 bili / x / b23（短链，需先展开）/ abbrev（缩写候选）/ 空串（不是专门处理的链接）。"""
     try:
         p = urlsplit(url.strip())
     except ValueError:
@@ -62,6 +64,8 @@ def kind_of(url: str) -> str:
         return "bili"
     if host in _X_HOSTS and _X_STATUS.match(p.path):
         return "x"
+    if abbrev.term_of(url):
+        return "abbrev"
     return ""
 
 
@@ -209,15 +213,20 @@ class ShareReader:
     """专门读取。read() 返回：
     - Page：接口读到了；
     - Reroute(网址)：读取链改读这个网址（视频、帖子接口用不了时是去掉追踪参数的网址；短链跳到别的页面时是跳转地址）；
-    - None：不是专门链接、开关关着（按原网址交还读取链）。
+    - None：不是专门链接、开关关着，或缩写词条查不了（按原网址交还读取链）。
     明确“视频/帖子不存在”时抛 SourceError(status=404)，读取链据此结束（换读取方式也读不到）。
 
-    links：B 站、X、b23 走接口（配置“B 站视频、X 帖子用公开接口读取”）。冷却按 b23 / bili / x 分开记。"""
+    links：B 站、X、b23 走接口（配置“B 站视频、X 帖子用公开接口读取”）；abbrev_on：缩写条目重新查词库
+    （配置“问缩写时查拼音缩写词典”）。两者分开开关。冷却按 b23 / bili / x / abbrev 分开记。"""
 
-    def __init__(self, http: Any, *, links: bool = True) -> None:
+    def __init__(self, http: Any, *, links: bool = True, abbrev_on: bool = True) -> None:
         self._http = http          # hub.net.Http（走插件代理设置，不跟随跳转）
         self._links = links
+        self._abbrev = abbrev_on
         self._off_until: dict[str, float] = {}
+
+    def _enabled(self, kind: str) -> bool:
+        return self._abbrev if kind == "abbrev" else self._links
 
     def _ready(self, kind: str) -> bool:
         return time.monotonic() >= self._off_until.get(kind, 0.0)
@@ -227,13 +236,17 @@ class ShareReader:
 
     async def read(self, url: str) -> Page | Reroute | None:
         kind = kind_of(url)
-        if not kind or not self._links:
+        if not kind or not self._enabled(kind):
             return None
         if kind == "b23":
             return await self._short(url)
         if kind == "bili":
             return await self._video(url)
-        return await self._x(url)
+        if kind == "x":
+            return await self._x(url)
+        if kind == "abbrev" and self._ready("abbrev"):
+            return await self._abbrev_page(url)
+        return None
 
     async def _short(self, url: str) -> Page | Reroute:
         p = urlsplit(url.strip())
@@ -308,3 +321,14 @@ class ShareReader:
             return Reroute(canon)
         page = x_page(canon, data) if isinstance(data, dict) else None
         return page if page is not None else Reroute(canon)
+
+    async def _abbrev_page(self, url: str) -> Page | None:
+        term = abbrev.term_of(url)
+        try:
+            hits = await abbrev.lookup(self._http, [term])
+        except SourceError:
+            self._cool("abbrev")
+            return None
+        if not hits:
+            return Page(url, f"缩写 {term}", f"“能不能好好说话”缩写词库里没有 {term} 的解释。", "nbnhhsh")
+        return Page(url, hits[0].title, hits[0].snippet, "nbnhhsh")

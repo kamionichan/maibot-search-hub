@@ -395,7 +395,7 @@ class PageGone(SourceError):
 class ReadChain:
     """D3：Host web.fetch → fetch-url API → 内置读取器。前一级不可用（未配置/未安装）时才往下走。
     D72 补充：任何一级明确报告 404/410 时直接结束（换读取方式访问的还是同一个网址），并抛出 PageGone。
-    D100：最前面加“专门读取”（share.ShareReader：B 站视频、X 帖子走公开接口）；它返回 None 时照常往下走，
+    D100：最前面加“专门读取”（share.ShareReader：B 站视频、X 帖子、缩写词条走公开接口）；它返回 None 时照常往下走，
     返回 Reroute 时改读那个去掉追踪参数的网址（R71-03）。"""
 
     FETCH_URL_API = "com.0-hz.fetch-url.fetch_url"

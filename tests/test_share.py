@@ -1,14 +1,20 @@
-"""D100：分享链接专门读取（B 站、X）。MockTransport，不联网。
+"""D100：分享链接专门读取（B 站、X）与拼音缩写词典。MockTransport，不联网。
 
 接口返回的字段结构照 2026-12-04 真实返回整理；内容（视频、帖子、账号、搜索词）全部是编的（R71-01：公开仓库里
 不放正式实例的搜索词和群里转发过的链接）。"""
 
+import asyncio
+import json
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from hub.net import Http, SourceError
+from hub import abbrev
+from hub.executor import Executor, make_plan
+from hub.health import Health
+from hub.net import Http, Outcome, SourceError
+from hub.providers import Hit, ProviderInfo
 from hub.reader import BuiltinReader, PageGone, ReadChain, Reroute
 from hub.share import ShareReader, kind_of
 
@@ -23,6 +29,8 @@ OEMBED = {"author_name": "示例账号", "author_url": "https://twitter.com/exam
           "html": '<blockquote class="twitter-tweet"><p lang="zh" dir="ltr">今天的甜点 <a href="https://x.com/hashtag/x">#示例</a> '
                   '<a href="https://t.co/b">pic.twitter.com/AbCdEf1234</a></p>&mdash; 示例账号 (@example_user) '
                   f'<a href="{XPOST}">December 1, 2026</a></blockquote>'}
+GUESS = [{"name": "yyds", "trans": ["永远的神", "永远单身"]}, {"name": "xswl", "trans": []},
+         {"name": "qwer", "inputting": []}, {"name": "zzz", "trans": None}]
 
 
 class Net:
@@ -63,8 +71,9 @@ def redirect_to(target):
     (f"https://www.bilibili.com/video/{BV}/?spm_id_from=333", "bili"), (f"https://m.bilibili.com/video/{BV}", "bili"),
     ("https://www.bilibili.com/video/av170001", "bili"), (SHORT, "b23"),
     (XPOST, "x"), ("https://twitter.com/a_b/status/123456789", "x"),
+    ("https://lab.magiconch.com/nbnhhsh/?text=yyds", "abbrev"),
     ("https://www.bilibili.com/read/cv123", ""), ("https://space.bilibili.com/1", ""), ("https://x.com/example_user", ""),
-    ("https://evilbilibili.com/video/" + BV, ""), ("ftp://b23.tv/x", ""),
+    ("https://evilbilibili.com/video/" + BV, ""), ("ftp://b23.tv/x", ""), ("https://lab.magiconch.com/nbnhhsh/?text=Python", ""),
 ])
 def test_kind_of(url, kind):
     assert kind_of(url) == kind
@@ -220,12 +229,14 @@ async def test_x_missing_is_gone_other_errors_reroute_clean():
 
 
 async def test_switches():
-    net = Net(BILI)
-    r = ShareReader(net.http(), links=False)
+    net = Net({**BILI, "https://lab.magiconch.com/api/nbnhhsh/guess": j(GUESS)})
+    r = ShareReader(net.http(), links=False, abbrev_on=True)
     assert await r.read(f"https://www.bilibili.com/video/{BV}") is None
     assert await r.read("https://b23.tv/x") is None
-    assert await r.read(XPOST) is None
-    assert net.urls() == []
+    assert (await r.read("https://lab.magiconch.com/nbnhhsh/?text=yyds")).via == "nbnhhsh"
+    r2 = ShareReader(net.http(), links=True, abbrev_on=False)
+    assert await r2.read("https://lab.magiconch.com/nbnhhsh/?text=yyds") is None
+    assert not any("b23.tv" in u for u in net.urls())
 
 
 # ---------------- 读取链 ----------------
@@ -283,7 +294,636 @@ async def test_chain_without_share_unchanged():
     assert page.via == "host_web"
 
 
-# ---------------- 插件层：开关、整卡 ----------------
+# ---------------- 缩写词典（D106：模型在 abbr 里填要查的缩写） ----------------
+@pytest.mark.parametrize("value,terms", [
+    ("yyds", ["yyds"]), ("YYDS", ["yyds"]), ("“yyds”", ["yyds"]), ("u1s1", ["u1s1"]),
+    ("yyds,xswl", ["yyds", "xswl"]), ("yyds， xswl、nsdd", ["yyds", "xswl", "nsdd"]), ("yyds xswl", ["yyds", "xswl"]),
+    ("yyds,yyds", ["yyds"]), (["yyds", "XSWL"], ["yyds", "xswl"]), (["yyds", " "], ["yyds"]),
+    ("ab,cd,ef,gh", []),                                                  # 超过 3 个：整个不查
+    # 有一段格式不对就整个不查（R76-01）：纯数字、太长、带符号、单个字母、空、英文句子
+    ("123", []), ("abcdefgh", []), ("a", []), ("", []), (None, []), ("let me go", ["let", "me", "go"]),
+    ("let me go now", []), ("https://example.org/x", []), ("@alice", []), ("yy-ds", []), ("永远的神", []),
+    ("yyds 永远的神", []), ("yyds, a", []),
+    # R75-01：网址、路径不拆成几段
+    ("https://demo.example/u/alice", []), ("yyds, https://demo.example/u/alice/post", []),
+    ("demo.example/u/alice", []), ("u/alice", []), ("yyds/xswl", []),
+    # R76-01：网址里用逗号、分号隔开的名字，不会被当成另填的缩写
+    ("https://demo.example/people?names=bob,alice", []), ("https://demo.example/items;alice", []),
+    ("yyds, https://demo.example/people?names=bob,alice", []), (["https://demo.example/people?names=bob,alice"], []),
+    # R75-02：不是字符串（布尔、数字、对象）一律当没填；列表里混了别的类型也整个不查
+    (True, []), (False, []), (123, []), ({"term": "xswl", "note": "asked alice yesterday"}, []),
+    ([{"term": "xswl"}, "yyds"], []), (["yyds", 123, None, True], []),
+    # R77-05：引号、括号里多一个空格是排版，不算多出一段；只有引号的输入当没填
+    ("“ yyds ”", ["yyds"]), ("（ YYDS ）", ["yyds"]), ("“yyds” ， “ xswl ”", ["yyds", "xswl"]), ("“ ”", []),
+    ("“ yyds 永远的神 ”", []),
+])
+def test_abbr_param_terms(value, terms):
+    assert abbrev.parse_terms(value) == terms
+
+
+async def test_abbr_param_drives_lookup_and_payload(tmp_path):
+    """D106：只有模型在 abbr 里填了缩写才查词库，发出去的就是这几个词（经格式检查）；不填不查，搜索词里的
+    英文、人名、网址一律不发。经 search() 真实入口，捕获实际 POST。"""
+    import plugin as P
+    from test_plugin import _grant
+
+    sent = []
+
+    def guess(req):
+        sent.append(json.loads(req.content)["text"])
+        return httpx.Response(200, json=GUESS)
+
+    class Main:
+        info = ProviderInfo("keenable", "keenable", "fast", False, True, False)
+
+        async def search(self, q, *, max_results):
+            return _web()
+
+    p = P.SearchHubPlugin()
+    p._ctx = SimpleNamespace(paths=SimpleNamespace(data_dir=tmp_path), send=None, maisaka=None,  # type: ignore[attr-defined]
+                             logger=SimpleNamespace(warning=lambda *a, **k: None))
+    p._plugin_config_instance = P.HubConfig()  # type: ignore[attr-defined]
+    await p.on_load()
+    try:
+        p.config.verify.enabled = False
+        p.config.search.cache_enabled = False
+        p._providers = [Main()]
+        p._http = Net({"https://lab.magiconch.com/api/nbnhhsh/guess": guess}).http()
+        for i, (query, abbr) in enumerate([
+                ("alice 说的 yyds 是什么意思", "yyds"),             # 搜索词里有人名：只发模型填的
+                ("yyds 是什么意思？这个梗 alice 一直在用。", ""),     # 没填：不查
+                ("看 https://demo.example/x?id=ab12 yyds xswl 是什么", "yyds, xswl"),
+                ("群主alice发的 kfc 是什么意思", "Alice"),           # 模型填错成人名：照格式也会发（只发这一个词）
+                ("某个梗 是什么", "永远的神"),                        # 格式不对：不查
+                ("看这个 https://demo.example/u/alice", "https://demo.example/u/alice"),   # R75-01：网址整项丢掉
+                ("看这个", "https://demo.example/people?names=bob,alice"),                 # R76-01：网址里逗号隔开的名字
+                ("看这个", "yyds, https://demo.example/items;alice"),                     # R76-01：有一段是网址就整个不查
+                ("某个梗 是什么", {"term": "xswl", "note": "asked alice yesterday"}),       # R75-02：对象不拆
+                ("某个梗 是什么", True),
+                ("yyds 是什么", "yyds")]):
+            args = await _grant(p, session=f"s{i}", args={"query": query, "depth": "quick", "abbr": abbr})
+            res = await p.search(**args)
+            assert res["success"]
+        assert sent == ["yyds", "yyds,xswl", "alice", "yyds"]
+        # 开着缓存：同一搜索词先不填 abbr 搜过一次，再填 abbr 搜，不能命中前一次的缓存而漏查词典
+        p.config.search.cache_enabled = True
+        for i, abbr in enumerate(["", "nsdd", "nsdd"]):
+            args = await _grant(p, session=f"c{i}", args={"query": "nsdd 是什么梗", "depth": "quick", "abbr": abbr})
+            assert (await p.search(**args))["success"]
+        assert sent == ["yyds", "yyds,xswl", "alice", "yyds", "nsdd"]      # 第三次同词同 abbr：命中缓存，不再查
+        p.config.search.cache_enabled = False
+        # 关掉开关：填了也不查（_apply_config 会重建来源，这里只翻开关的结果；开关接线在 test_plugin_wiring_and_switches）
+        p._abbrev_on = False
+        args = await _grant(p, session="s9", args={"query": "yyds 是什么", "depth": "quick", "abbr": "yyds"})
+        assert (await p.search(**args))["success"] and sent == ["yyds", "yyds,xswl", "alice", "yyds", "nsdd"]
+    finally:
+        await p.on_unload()
+
+
+async def test_abbr_added_while_same_search_runs_is_not_sent(tmp_path):
+    """D110：同一搜索（或相似说法）还在进行时又填了缩写：只合并网页搜索，不另查词典，回复里照实说这次没有另查，
+    不劝模型过后再搜（R77-01/02），也不说“以送回结果为准”（R78-01：送回卡只列前几条）。R76 审查的候选版本里
+    “合并时当场单独查”出了六处问题，整个去掉。点名来源时也一样不查（R76-02）；点名来源那次
+    计划里没有词典，所以这个缩写不算“已经在查”（R76-03），之后不点名再搜会照常查。"""
+    import plugin as P
+    from test_plugin import _grant
+
+    sent, gate = [], asyncio.Event()
+
+    def guess(req):
+        sent.append(json.loads(req.content)["text"])
+        return httpx.Response(200, json=[{"name": t, "trans": ["示例含义"]} for t in sent[-1].split(",")])
+
+    class Slow:
+        info = ProviderInfo("keenable", "keenable", "fast", False, True, False)
+
+        async def search(self, q, *, max_results):
+            await gate.wait()
+            return _web()
+
+    p = P.SearchHubPlugin()
+    p._ctx = SimpleNamespace(paths=SimpleNamespace(data_dir=tmp_path), send=None, maisaka=None,  # type: ignore[attr-defined]
+                             logger=SimpleNamespace(warning=lambda *a, **k: None))
+    p._plugin_config_instance = P.HubConfig()  # type: ignore[attr-defined]
+    await p.on_load()
+    try:
+        p.config.verify.enabled = False
+        p.config.search.cache_enabled = False
+        p.config.search.sync_window_seconds = 1
+        p._providers = [Slow()]
+        p._http = Net({"https://lab.magiconch.com/api/nbnhhsh/guess": guess}).http()
+
+        async def run(query, abbr, provider=""):
+            args = await _grant(p, session="s", args={"query": query, "depth": "quick", "abbr": abbr, "provider": provider})
+            return await p.search(**args)
+
+        first = await run("nsdd xswl 两个缩写", "")
+        assert "已转为后台任务" in first["content"] and sent == []
+        same = await run("nsdd xswl 两个缩写", "nsdd")                         # 同一搜索：合并，不另查
+        assert "与正在进行的同一搜索合并" in same["content"] and sent == []
+        assert "[缩写词典]" in same["content"] and "nsdd" in same["content"] and "没有另查" in same["content"]
+        assert "再搜" not in same["content"]          # R77-01/02：不叫模型过后再搜（和送回卡的“不要继续搜索”冲突）
+        similar = await run("nsdd xswl 两个缩写 2026", "xswl")                  # D80 相似说法：同样不查
+        assert "还在后台进行" in similar["content"] and sent == [] and "没有另查" in similar["content"]
+        again = await run("nsdd xswl 两个缩写", "")                             # 没填：不提词典
+        assert sent == [] and "缩写词典" not in again["content"]
+        gate.set()
+        await asyncio.gather(*(j.task for j in p.jobs.active("s")))  # type: ignore[union-attr]
+        gate.clear()
+        # 进行中的搜索自己带了这个缩写：再填同一个不重复查；回复照样说“没有另查”，不按计划推断“已经查了”
+        # （R77-04：计划里有，执行时也可能被开关跳过）。R78-01：送回卡只列前几条，不能叫模型拿它判断查没查到
+        await run("u1s1 是什么", "u1s1")
+        assert sent == ["u1s1"]
+        dup = await run("u1s1 是什么", "u1s1")
+        assert sent == ["u1s1"] and "没有另查" in dup["content"]
+        assert "没列出不代表词库里没有" in dup["content"] and "为准" not in dup["content"]
+        gate.set()
+        await asyncio.gather(*(j.task for j in p.jobs.active("s")))  # type: ignore[union-attr]
+        gate.clear()
+        # R76-02：点名来源时不查词典（新建、合并都不查）
+        named = await run("yyds 是什么", "yyds", provider="keenable")
+        assert sent == ["u1s1"] and "已转为后台任务" in named["content"]
+        merged = await run("yyds 是什么", "yyds", provider="keenable")
+        assert sent == ["u1s1"] and "与正在进行的同一搜索合并" in merged["content"]
+        # R76-03：点名来源那次计划里没有词典，任务上不记 yyds；合并回复照实说没有另查
+        job = next(j for j in p.jobs.active("s"))  # type: ignore[union-attr]
+        assert job.abbr == [] and "没有另查" in merged["content"]
+        gate.set()
+        await asyncio.gather(*(j.task for j in p.jobs.active("s")))  # type: ignore[union-attr]
+        await run("yyds 是什么", "yyds")                                           # 不点名再搜：照常查
+        assert sent == ["u1s1", "yyds"]
+    finally:
+        gate.set()
+        await p.on_unload()
+
+
+@pytest.mark.parametrize("kind", ["queued", "retry"])
+async def test_abbrev_switch_off_stops_old_plans(tmp_path, kind):
+    """R75-05：管理员中途关掉缩写词典（经真实配置更新回调）：已经排队还没发、或第一次连接失败正在等重试的旧搜索，
+    之后都不再发词典请求；主搜索照常完成。"""
+    import plugin as P
+    from test_plugin import _grant
+
+    posts, first, fail = [], asyncio.Event(), asyncio.Event()
+    gate = asyncio.Event()
+
+    def guess(req):
+        posts.append(p.config.search.abbrev_enabled)
+        if kind == "retry" and len(posts) == 1:
+            first.set()
+            raise httpx.ConnectError("连接未建立", request=req)
+        return httpx.Response(200, json=GUESS)
+
+    class Main:
+        info = ProviderInfo("keenable", "keenable", "fast", False, True, False)
+
+        async def search(self, q, *, max_results):
+            if q == "占位的慢搜索":
+                await gate.wait()
+            return _web()
+
+    p = P.SearchHubPlugin()
+    p._ctx = SimpleNamespace(paths=SimpleNamespace(data_dir=tmp_path), send=None, maisaka=None,  # type: ignore[attr-defined]
+                             logger=SimpleNamespace(warning=lambda *a, **k: None))
+    p._plugin_config_instance = P.HubConfig()  # type: ignore[attr-defined]
+    await p.on_load()
+    try:
+        p.config.verify.enabled = False
+        p.config.search.cache_enabled = True
+        p.config.search.per_session_running = 1
+        p.config.search.sync_window_seconds = 1
+        p._apply_config()
+        p._providers = [Main()]
+        # 用插件自己的 Http（同一份 SourceError），连接失败才会按“没发出去”重试
+        p._http = P.Http(transport=httpx.MockTransport(guess))
+
+        async def run(query, abbr):
+            args = await _grant(p, session="s", args={"query": query, "depth": "quick", "abbr": abbr})
+            return await p.search(**args)
+
+        if kind == "queued":
+            await run("占位的慢搜索", "")                       # 占住本会话唯一的并发名额
+            await run("yyds 是什么意思", "yyds")                  # 排队，还没发
+            assert posts == []
+        else:
+            gate.set()
+            task = asyncio.create_task(run("yyds 是什么意思", "yyds"))
+            await first.wait()                                     # 第一次连接失败，进入 1 秒退避
+        p.config.search.abbrev_enabled = False
+        await p.on_config_update("self", p.config.model_dump(), "2")
+        gate.set()
+        if kind == "retry":
+            await task
+        jobs = list(p.jobs.active("s"))  # type: ignore[union-attr]
+        await asyncio.gather(*(j.task for j in jobs))
+        assert posts == ([] if kind == "queued" else [True])     # 关掉之后一次也没发（重试那次也不发）
+        job = next(j for j in p.jobs._jobs.values() if j.query == "yyds 是什么意思")  # type: ignore[union-attr]
+        notes = [a["note"] for a in p.ledger.get_trace("s", job.job_id)["attempts"] if a["src"] == "nbnhhsh"]  # type: ignore[index,union-attr]
+        assert notes[-1] == "管理员已关闭"
+        done = [j for j in p.jobs._jobs.values() if j.query == "yyds 是什么意思"]  # type: ignore[union-attr]
+        assert done and done[0].result is not None and done[0].result.used_sources == ["keenable"]
+        # R76-04：词典这次没查成，结果不进带缩写的缓存；重新打开后同样的问题会重新查
+        assert not any(k.endswith("|yyds") for k, in p.ledger._db.execute("select key from cache"))  # type: ignore[union-attr]
+        p.config.search.abbrev_enabled = True
+        await p.on_config_update("self", p.config.model_dump(), "3")
+        p._providers = [Main()]                                    # 配置更新会重建来源和 Http，换回假的
+        p._http = P.Http(transport=httpx.MockTransport(guess))
+        before = len(posts)
+        again = await run("yyds 是什么意思", "yyds")
+        assert len(posts) == before + 1 and "缓存" not in again["content"]
+    finally:
+        gate.set()
+        await p.on_unload()
+
+
+async def test_abbr_result_cached_only_after_dictionary_answered(tmp_path):
+    """R76-04：带缩写的搜索，只有词典这次真的查成了才写缓存。词典限流（429）、冷却中计划里没有词典时，
+    主结果再完整也不写带这个缩写的缓存，免得之后同样的问题一直拿缓存、不再查词典。"""
+    import plugin as P
+    from test_plugin import _grant
+
+    posts, replies = [], [httpx.Response(429, headers={"Retry-After": "30"})]
+
+    def guess(req):
+        posts.append(json.loads(req.content)["text"])
+        return replies.pop(0) if replies else httpx.Response(200, json=GUESS)
+
+    class Main:
+        info = ProviderInfo("keenable", "keenable", "fast", False, True, False)
+
+        async def search(self, q, *, max_results):
+            return _web()
+
+    p = P.SearchHubPlugin()
+    p._ctx = SimpleNamespace(paths=SimpleNamespace(data_dir=tmp_path), send=None, maisaka=None,  # type: ignore[attr-defined]
+                             logger=SimpleNamespace(warning=lambda *a, **k: None))
+    p._plugin_config_instance = P.HubConfig()  # type: ignore[attr-defined]
+    await p.on_load()
+    try:
+        p.config.verify.enabled = False
+        p.config.search.cache_enabled = True
+        p._providers = [Main()]
+        p._http = P.Http(transport=httpx.MockTransport(guess))
+
+        async def run(i):
+            args = await _grant(p, session=f"c{i}", args={"query": "yyds 是什么梗", "depth": "quick", "abbr": "yyds"})
+            res = await p.search(**args)
+            assert res["success"]
+            return res["content"]
+
+        assert "缓存" not in await run(0) and posts == ["yyds"]        # 429：词典进入冷却，不写缓存
+        assert not p.health.available(abbrev.NAME)
+        assert "缓存" not in await run(1) and posts == ["yyds"]        # 冷却中：计划里没有词典，也不写缓存
+        p.health._st(abbrev.NAME).cooldown_until = 0.0
+        assert "缓存" not in await run(2) and posts == ["yyds", "yyds"]   # 冷却过了：照常查，查成了才写缓存
+        assert "缓存" in await run(3) and posts == ["yyds", "yyds"]        # 同样的问题：拿缓存，不再查
+        # R77-03：没填缩写的搜索，缓存键与 0.6.3 写的完全相同（升级后旧缓存照样能用）；填了才在后面加缩写
+        args = await _grant(p, session="c9", args={"query": "yyds 是什么梗", "depth": "quick"})
+        assert (await p.search(**args))["success"]
+        nq = P._norm_query("yyds 是什么梗")
+        keys = {k for k, in p.ledger._db.execute("select key from cache")}  # type: ignore[union-attr]
+        assert keys == {f"{nq}|quick|auto|any|", f"{nq}|quick|auto|any||yyds"}
+    finally:
+        await p.on_unload()
+
+
+async def test_abbrev_lookup_parses_reply():
+    net = Net({"https://lab.magiconch.com/api/nbnhhsh/guess": j(GUESS)})
+    hits = await abbrev.lookup(net.http(), ["yyds", "xswl", "qwer"])
+    assert json.loads(net.seen[0].content) == {"text": "yyds,xswl,qwer"}
+    assert [h.url for h in hits] == ["https://lab.magiconch.com/nbnhhsh/?text=yyds"]
+    assert "永远的神" in hits[0].title and "只是候选" in hits[0].snippet and hits[0].source == "nbnhhsh"
+    with pytest.raises(SourceError):
+        await abbrev.lookup(Net({"https://lab.magiconch.com/": j({"error": 1})}).http(), ["yyds"])
+
+
+class Prov:
+    def __init__(self, name, hits, delay=0.0, fail=False, paid=False):
+        self.info = ProviderInfo(name, name, "fast", paid, not paid, False)
+        self.hits, self.delay, self.fail, self.calls = hits, delay, fail, 0
+
+    async def search(self, q, *, max_results):
+        self.calls += 1
+        await asyncio.sleep(self.delay)
+        if self.fail:
+            raise SourceError(Outcome.UNKNOWN, "x")
+        return self.hits
+
+
+def _web(n=4):
+    return [Hit(f"yyds 贴吧帖子{i}", f"https://s{i}.example.com/a", "yyds 是什么") for i in range(n)]
+
+
+async def test_side_query_merged_without_affecting_plan():
+    net = Net({"https://lab.magiconch.com/api/nbnhhsh/guess": j(GUESS)})
+    side = abbrev.AbbrevProvider(net.http(), ["yyds"])
+    main = Prov("keenable", _web())
+    h = Health()
+    plan = make_plan([main], h, depth="normal", query="yyds 是什么", side=[side])
+    assert plan.side == [side] and plan.primary == [main]
+    r = await Executor(h).run(plan, "yyds 是什么")
+    assert r.results[0].url == "https://lab.magiconch.com/nbnhhsh/?text=yyds"      # 词典的候选排在最前
+    assert "nbnhhsh" in r.used_sources and r.complete
+    assert {a.source for a in r.attempts} == {"keenable", "nbnhhsh"}
+    assert [json.loads(x.content) for x in net.seen] == [{"text": "yyds"}]
+    # 点名来源：不附带
+    assert make_plan([main], h, depth="normal", query="yyds 是什么", provider="keenable", side=[side]).side == []
+
+
+async def test_side_failure_does_not_mark_partial_or_fill_missing():
+    """词典查不通：不算“部分来源失败”；词典的结果也不能把“结果偏少”判成够了（够不够只看主来源）。"""
+    h = Health()
+    bad = abbrev.AbbrevProvider(Net({"https://lab.magiconch.com/": j({}, status=500)}).http(), ["yyds"])
+    r = await Executor(h).run(make_plan([Prov("keenable", _web())], h, depth="normal", query="yyds 是什么", side=[bad]),
+                              "yyds 是什么")
+    assert r.complete and "nbnhhsh" not in r.used_sources and len(r.results) == 4
+    h2 = Health()
+    good = abbrev.AbbrevProvider(Net({"https://lab.magiconch.com/api/nbnhhsh/guess": j(GUESS)}).http(), ["yyds"])
+    thin = Prov("keenable", _web(1))
+    more = Prov("tavily", [Hit("yyds 另一条", "https://t.example.org/b", "yyds 是什么")])
+    r2 = await Executor(h2).run(make_plan([thin, more], h2, depth="quick", query="yyds 是什么", side=[good]), "yyds 是什么")
+    assert "few" in r2.missing and len(r2.results) == 2
+
+
+async def test_side_slow_waits_bounded_and_stays_in_trace(monkeypatch):
+    """附带查询慢：主来源查完最多再等 SIDE_WAIT。R71-05：没等到的那次也留在 attempts 里（标 cancelled），
+    trace 里看得到“查过词典”；run() 返回时它已经结束，没有残留任务。"""
+    import hub.executor as ex
+    monkeypatch.setattr(ex, "SIDE_WAIT", 0.05)
+    h = Health()
+    slow = Prov("nbnhhsh", [Hit("x", "https://lab.magiconch.com/nbnhhsh/?text=yyds", "y")], delay=5)
+    e = Executor(h)
+    t0 = asyncio.get_running_loop().time()
+    r = await e.run(make_plan([Prov("keenable", _web())], h, depth="quick", query="yyds 是什么", side=[slow]), "yyds 是什么")
+    assert asyncio.get_running_loop().time() - t0 < 1.0
+    assert "nbnhhsh" not in r.used_sources and len(r.results) == 4
+    assert [(a.source, a.outcome) for a in r.attempts if a.source == "nbnhhsh"] == [("nbnhhsh", "cancelled")]
+    assert not e.tails
+
+
+async def test_side_in_trace_when_job_times_out():
+    """R71-05：主来源已返回、词典还在等时搜索整体超时（JobManager.wait_for）：已经发出的词典请求也记进 trace
+    （标 cancelled）；任务结束时附带查询已经停掉，没有残留。"""
+    from hub.jobs import Job, JobManager
+    from hub.ledger import Ledger
+    from hub.executor import Plan
+    led = Ledger(None)
+    jm = JobManager(led, job_timeout=0.05)
+    side = Prov("nbnhhsh", [], delay=5)
+    job = Job("J1", "s", "yyds 是什么", "quick", "facts", "any", "planner")
+    await jm.start(job, Plan("quick", [Prov("main", _web())], side=[side]), Executor(Health()), 0)
+    await asyncio.gather(job.task, return_exceptions=True)
+    lingering = [t for t in asyncio.all_tasks() if not t.done() and "_side_one" in repr(t.get_coro())]
+    await jm.shutdown()
+    srcs = {a["src"]: a["out"] for a in led.get_trace("s", "J1")["attempts"]}
+    assert job.status == "timed_out" and srcs == {"main": "ok", "nbnhhsh": "cancelled"}
+    assert lingering == []
+    led.close()
+
+
+async def test_trace_keeps_side_attempt_when_main_times_out_without_results():
+    """R72-05：词典已经正常返回（查不到）、主来源到时限还没返回：超时交付的部分结果里也要有词典那次请求，
+    trace 里看得到（以前没有任何结果时整个快照为空）。"""
+    from hub.jobs import Job, JobManager
+    from hub.ledger import Ledger
+    from hub.executor import Plan
+    led = Ledger(None)
+    jm = JobManager(led, job_timeout=0.1)
+    job = Job("J1", "s", "yyds 是什么", "quick", "facts", "any", "planner")
+    await jm.start(job, Plan("quick", [Prov("main", _web(), delay=5)], side=[Prov("nbnhhsh", [])]), Executor(Health()), 0)
+    await asyncio.gather(job.task, return_exceptions=True)
+    srcs = {a["src"]: a["out"] for a in led.get_trace("s", "J1")["attempts"]}
+    assert job.status == "timed_out" and srcs.get("nbnhhsh") == "ok" and "main" in srcs
+    await jm.shutdown()
+    led.close()
+
+
+class _SlowClose(Prov):
+    """取消后还要一会儿才结束（模拟关连接）。"""
+
+    def __init__(self, name, close):
+        super().__init__(name, [])
+        self.close, self.finished = close, False
+
+    async def search(self, q, *, max_results):
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(self.close)
+            self.finished = True
+            raise
+        return []
+
+
+@pytest.mark.parametrize("when", ["before_fail", "in_backoff"])
+async def test_unload_never_sends_new_paid_request(when):
+    """R73-04、R74-03：搜索进行中卸载，附带查询关连接慢，付费主来源第一次连接失败（1 秒后本会重发）。
+    卸载开始在失败之前（before_fail）或已经进入 1 秒重试退避（in_backoff）：卸载期间都不再发出付费请求。"""
+    from collections import Counter
+    from hub.budget import Budget
+    from hub.executor import Plan
+    from hub.jobs import Job, JobManager
+    from hub.ledger import Ledger
+    led = Ledger(None)
+    jm = JobManager(led)
+    counts: Counter = Counter()
+    budget = Budget(lambda k: counts[k], lambda k, n: counts.update({k: n}))
+    e = Executor(Health(), budget=budget)
+    first, opened, fail, failed = asyncio.Event(), asyncio.Event(), asyncio.Event(), asyncio.Event()
+    during_unload = []
+
+    async def handler(req):
+        during_unload.append(jm._closing)
+        if len(during_unload) == 1:
+            first.set()
+            await fail.wait()
+            failed.set()
+            raise httpx.ConnectError("连接未建立", request=req)
+        return httpx.Response(200, json=[])
+
+    http = Http(transport=httpx.MockTransport(handler))
+
+    class Paid:
+        info = ProviderInfo("paid", "paid", "fast", True, False, False)
+
+        async def search(self, q, *, max_results):
+            return await http.post_json("https://paid.example/query", {"query": q})
+
+    class Side:
+        info = ProviderInfo("nbnhhsh", "nbnhhsh", "fast", False, True, False)
+
+        async def search(self, q, *, max_results):
+            opened.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(1.5)            # 关连接慢：卸载要等它，重试退避（1 秒）会在等待中到期
+
+    job = Job("J1", "s", "yyds 是什么意思", "normal", "facts", "any", "planner")
+    await jm.start(job, Plan("normal", [Paid()], side=[Side()]), e, 0)
+    await first.wait()
+    await opened.wait()
+    if when == "in_backoff":
+        fail.set()
+        await failed.wait()
+        await asyncio.sleep(0.3)                              # 已在 1 秒退避里
+    else:
+        asyncio.get_running_loop().call_later(0.2, fail.set)  # 卸载开始后才报告连接失败
+    try:
+        await jm.shutdown()
+        assert during_unload == [False] and budget.used_today("paid") == 1
+        assert not [t for t in jm._tails if not t.done()]
+    finally:
+        await http.aclose()
+        led.close()
+
+
+async def test_unload_lets_every_stream_finish_closing():
+    """R74-04：主请求和词典请求都还在读响应时卸载：每条响应流的关闭都走到结束，不被第二次取消打断
+    （主流关得快、词典流关得慢，或反过来）。"""
+    from hub.jobs import Job, JobManager
+    from hub.ledger import Ledger
+
+    class Stream(httpx.AsyncByteStream):
+        def __init__(self, delay):
+            self.delay, self.started, self.clean = delay, asyncio.Event(), []
+
+        async def __aiter__(self):
+            self.started.set()
+            await asyncio.Event().wait()
+            yield b"[]"
+
+        async def aclose(self):
+            self.clean.append("开始")
+            try:
+                await asyncio.sleep(self.delay)
+            except asyncio.CancelledError:
+                self.clean.append("被再次取消")
+                raise
+            self.clean.append("结束")
+
+    for main_delay, side_delay in ((0.6, 1.25), (1.25, 0.6)):
+        led = Ledger(None)
+        jm = JobManager(led)
+        main, side = Stream(main_delay), Stream(side_delay)
+
+        def handler(req, main=main, side=side):
+            return httpx.Response(200, stream=main if req.url.host == "paid.example" else side)
+
+        http = Http(transport=httpx.MockTransport(handler))
+
+        class Paid:
+            info = ProviderInfo("paid", "paid", "fast", True, False, False)
+
+            async def search(self, q, *, max_results):
+                return await http.post_json("https://paid.example/query", {"query": q})
+
+        e = Executor(Health())
+        q = "yyds 是什么意思"
+        plan = make_plan([Paid()], e.health, depth="normal", query=q, side=[abbrev.AbbrevProvider(http, ["yyds"])])
+        await jm.start(Job("J1", "s", q, "normal", "facts", "any", "planner"), plan, e, 0)
+        await asyncio.wait_for(asyncio.gather(main.started.wait(), side.started.wait()), 3)
+        try:
+            await jm.shutdown()
+            assert main.clean == ["开始", "结束"] and side.clean == ["开始", "结束"], (main_delay, main.clean, side.clean)
+            assert not [t for t in jm._tails if not t.done()]
+        finally:
+            await http.aclose()
+            led.close()
+
+
+@pytest.mark.parametrize("depth", ["quick", "deep"])
+async def test_host_cancel_first_lets_side_stream_finish_closing(depth):
+    """R75-04：MaiBot 1.4.9 卸载插件时先取消插件的全部任务（搜索任务连同附带查询一起被取消），再调 on_unload。
+    主请求关流慢、词典请求已经在关连接时，搜索收尾不再把词典请求取消第二次：两条流的关闭都走到结束。"""
+    from hub.jobs import Job, JobManager
+    from hub.ledger import Ledger
+
+    class Stream(httpx.AsyncByteStream):
+        def __init__(self, delay):
+            self.delay, self.started, self.clean = delay, asyncio.Event(), []
+
+        async def __aiter__(self):
+            self.started.set()
+            await asyncio.Event().wait()
+            yield b"[]"
+
+        async def aclose(self):
+            self.clean.append("开始")
+            try:
+                await asyncio.sleep(self.delay)
+            except asyncio.CancelledError:
+                self.clean.append("被再次取消")
+                raise
+            self.clean.append("结束")
+
+    led = Ledger(None)
+    jm = JobManager(led)
+    main, side = Stream(0.12), Stream(0.4)
+    http = Http(transport=httpx.MockTransport(
+        lambda req: httpx.Response(200, stream=main if req.url.host == "paid.example" else side)))
+
+    class Paid:
+        info = ProviderInfo("paid", "paid", "fast", True, False, False)
+
+        async def search(self, q, *, max_results):
+            return await http.post_json("https://paid.example/query", {"query": q})
+
+    e = Executor(Health())
+    q = "xswl 是什么意思"
+    plan = make_plan([Paid()], e.health, depth=depth, query=q, side=[abbrev.AbbrevProvider(http, ["xswl"])])
+    job = Job("J1", "s", q, depth, "facts", "any", "planner")
+    await jm.start(job, plan, e, 0)
+    await asyncio.wait_for(asyncio.gather(main.started.wait(), side.started.wait()), 3)
+    try:
+        # Host 的做法：取消插件登记的全部任务（搜索任务和它下面的附带查询都在里面）并等它们结束
+        tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and "_side_one" in repr(t.get_coro())]
+        job.task.cancel()
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(job.task, *tasks, return_exceptions=True)
+        await jm.shutdown()
+        assert main.clean == ["开始", "结束"] and side.clean == ["开始", "结束"], (main.clean, side.clean)
+        assert not [t for t in jm._tails if not t.done()]
+    finally:
+        await http.aclose()
+        led.close()
+
+
+@pytest.mark.parametrize("stop", ["timeout", "unload"])
+async def test_side_handed_over_before_waiting(stop):
+    """R72-06：主来源已返回、等词典时总时限到了（或插件卸载）：附带查询在等它收尾之前就交给 JobManager 托管，
+    trace 里记 cancelled（不是 pending），卸载时等它结束。"""
+    import hub.executor as ex
+    from hub.jobs import Job, JobManager
+    from hub.ledger import Ledger
+    from hub.executor import Plan
+    led = Ledger(None)
+    jm = JobManager(led, job_timeout=0.3 if stop == "timeout" else 30)
+    side = _SlowClose("nbnhhsh", close=0.5)
+    e = Executor(Health())
+    job = Job("J1", "s", "yyds 是什么", "quick", "facts", "any", "planner")
+    old = ex.SIDE_WAIT
+    ex.SIDE_WAIT = 0.2
+    try:
+        await jm.start(job, Plan("quick", [Prov("main", _web())], side=[side]), e, 0)
+        if stop == "unload":
+            await asyncio.sleep(0.3)               # 已经在 _stop_side 里等收尾
+        else:
+            await asyncio.gather(job.task, return_exceptions=True)
+            srcs = {a["src"]: a["out"] for a in led.get_trace("s", "J1")["attempts"]}
+            assert job.status == "timed_out" and srcs == {"main": "ok", "nbnhhsh": "cancelled"}
+            # 搜索已结束，附带查询还在收尾：已经交给 JobManager 托管
+            assert not side.finished and any("_side_one" in repr(t.get_coro()) for t in jm._tails)
+        await jm.shutdown()
+        assert side.finished                       # 卸载等它收尾，没有再取消一次把收尾打断
+        assert [a.outcome for a in e._side_attempts] == ["cancelled"]
+    finally:
+        ex.SIDE_WAIT = old
+        led.close()
+
+
+# ---------------- 插件层：开关、自动读原文跳过词典条目、整卡 ----------------
 async def test_plugin_wiring_and_switches(tmp_path):
     import plugin as P
     p = P.SearchHubPlugin()
@@ -292,10 +932,57 @@ async def test_plugin_wiring_and_switches(tmp_path):
     p._plugin_config_instance = P.HubConfig()  # type: ignore[attr-defined]
     await p.on_load()
     try:
-        assert p._reader._share._links
+        assert p._abbrev_on
+        share = p._reader._share
+        assert share._links and share._abbrev
+        assert "缩写词典" in p._status_text()
+        p.config.search.abbrev_enabled = False
         p.config.read.share_api = False
         p._apply_config()
-        assert not p._reader._share._links
+        assert not p._abbrev_on and not p._reader._share._links and not p._reader._share._abbrev
+        assert "缩写词典" not in p._status_text()
+    finally:
+        await p.on_unload()
+
+
+async def test_auto_read_skips_abbrev_entry(tmp_path):
+    import plugin as P
+
+    class Chain:
+        def __init__(self):
+            self.urls = []
+
+        async def read(self, url):
+            from hubplugin.hub.reader import Page
+            self.urls.append(url)
+            return Page(url, "帖子", "yyds 是什么：永远的神的缩写，贴吧常用。" * 10, "builtin")
+
+
+    class Main:
+        info = ProviderInfo("keenable", "keenable", "fast", False, True, False)
+
+        async def search(self, q, *, max_results):
+            return _web()
+
+    p = P.SearchHubPlugin()
+    p._ctx = SimpleNamespace(paths=SimpleNamespace(data_dir=tmp_path), send=None, maisaka=None,  # type: ignore[attr-defined]
+                             logger=SimpleNamespace(warning=lambda *a, **k: None))
+    p._plugin_config_instance = P.HubConfig()  # type: ignore[attr-defined]
+    await p.on_load()
+    try:
+        p.config.verify.enabled = False
+        p._providers, p._reader = [Main()], Chain()
+        p._http = Net({"https://lab.magiconch.com/api/nbnhhsh/guess": j(GUESS)}).http()
+        await p.hub_context(items=[], tool_definitions=[{"type": "function", "function": {"name": "search"}}],
+                            session_id="s")
+        out = await p.hub_grant(output_items=[{"item_type": "FunctionCallItem", "meta": {"logical_turn_id": "t"},
+                                               "tool_call": {"call_id": "c", "func_name": "search",
+                                                             "args": {"query": "yyds 是什么", "depth": "normal",
+                                                                      "abbr": "yyds"}}}],
+                                session_id="s")
+        res = await p.search(**out["modified_kwargs"]["output_items"][0]["tool_call"]["args"])
+        assert res["success"] and "永远的神" in res["content"] and "缩写词典" in res["content"]
+        assert p._reader.urls and not any("magiconch" in u for u in p._reader.urls)
     finally:
         await p.on_unload()
 

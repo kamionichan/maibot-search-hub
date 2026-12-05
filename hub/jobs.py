@@ -47,6 +47,7 @@ class Job:
     chat: str = ""                    # D72：发起搜索时最近几条聊天（同上）
     review: Any = None                # D72：verify.Review（读正文后的核查结论）
     enriching: bool = False           # R61-02：搜索已返回、正在读原文/核查——仍算在途
+    abbr: list[str] = field(default_factory=list)   # 这次搜索计划里附带查的缩写（R76-03：点名来源、词典冷却时为空）
 
     def row(self) -> dict[str, Any]:
         return {
@@ -60,6 +61,7 @@ class Job:
 
 Deliver = Callable[[str, list[Job]], Awaitable[bool]]
 MAX_FINISHED = 200
+TAIL_CLOSE = 2.0       # 卸载时，取消后的尾部请求（关连接）最多一起再等几秒（R72-06、D106）
 
 
 def _partial(executor: Any) -> RunResult | None:
@@ -119,6 +121,8 @@ class JobManager:
 
     async def start(self, job: Job, plan: Plan, executor: Executor, window: float) -> Job:
         self._evict_finished()
+        if hasattr(executor, "stopping"):
+            executor.stopping = lambda: self._closing      # D106：卸载开始后执行器不再发新请求
         self._jobs[job.job_id] = job
         self.ledger.save_job(job.row())
         job.task = asyncio.create_task(self._run(job, plan, executor))
@@ -351,7 +355,16 @@ class JobManager:
             t.cancel()
         if tasks or self._bg:
             await asyncio.gather(*tasks, *list(self._bg), return_exceptions=True)
-        # 搜索结束后仍在跑的请求：插件要卸载了，一并取消（结果已无处可去；服务端是否已计费无法撤回）
+        # 搜索结束后仍在跑的请求：插件要卸载了，一并取消（结果已无处可去；服务端是否已计费无法撤回）。
+        # D106（R74-03/04）：卸载开始后执行器不再发新请求（_closing 已置位），所以不用抢在等待前取消。
+        # 每个尾部只取消一次，然后统一最多等 TAIL_CLOSE 秒让它们关连接（R72-06：不再取消第二次把收尾打断）；
+        # 到时还没结束的才再取消一次。
+        live = [t for t in self._tails if not t.done()]
+        for t in live:
+            if not t.cancelling():
+                t.cancel()
+        if live:
+            await asyncio.wait(live, timeout=TAIL_CLOSE)
         for _ in range(3):   # 取消尾部请求时不会再产生新的尾部；循环只是保险
             tails = [t for t in self._tails if not t.done()]
             if not tails:

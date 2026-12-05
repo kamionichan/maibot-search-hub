@@ -71,6 +71,16 @@ def test_tool_schema_matches_host_wire_sample():
                                              "enum": ["quick", "normal", "deep"], "default": "normal"}
 
 
+def test_abbr_param_declared_and_survives_host_filter():
+    """D106：abbr 要写进参数声明（Host 会过滤掉没声明的参数，模型也看不到），可选，说明里写清只填缩写、不填人名。"""
+    schema = _tool_schema("search")
+    abbr = schema["properties"]["abbr"]
+    assert abbr["type"] == "string" and abbr["default"] == "" and "abbr" not in schema["required"]
+    assert "缩写" in abbr["description"] and "人名" in abbr["description"] and "最多 3 个" in abbr["description"]
+    args = {"query": "yyds 是什么意思", "abbr": "yyds"}
+    assert _host_filter(args, schema) == args
+
+
 def test_grant_field_survives_host_argument_filter():
     """0.6.1 时 _hub_grant 会被过滤掉（回归：正式实例 74 次被拒）。"""
     for tool, args in (("search", {"query": "x", "depth": "quick"}), ("read_source", {"ref": "S1", "focus": "y"})):

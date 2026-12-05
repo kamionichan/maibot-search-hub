@@ -54,6 +54,10 @@ class SearchSection(PluginConfigBase):
     allow_text_outbound: bool = F(True, "允许文字搜索", "关闭后，麦麦不会再把搜索词发给任何搜索服务（以图搜图另有开关）")
     proxy: str = F("", "HTTP 代理", "文字搜索、以图搜图、读原文、找图都会走这个代理（camofox 浏览器、麦麦联网服务除外）；"
                    "服务器访问不了境外网站时填。留空直连", placeholder="例：http://127.0.0.1:7890")
+    abbrev_enabled: bool = F(True, "问缩写时查拼音缩写词典",
+                             "有人问“yyds 是什么意思”“xswl 是什么梗”时，麦麦搜索时会填上被问的缩写，插件另外查"
+                             "“能不能好好说话”词库（lab.magiconch.com），查到的可能含义作为一条结果交给核查。"
+                             "只发出麦麦填的这几个缩写，不发搜索词和聊天内容")
     priority: str = F("", "优先使用的来源（可选）", "留空按问题的语言自动排序。填来源的英文名，用英文逗号分隔",
                       placeholder="例：baidu,exa")
     cache_enabled: bool = F(True, "缓存搜索结果", "短时间内问同样的问题，直接用上次的结果")
@@ -350,7 +354,8 @@ CONFIG_TABS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 # 平时收起的设置：(TOML 节, 字段)。值和默认值不同（改过）时照常显示；打开“显示全部设置”后全部显示。
 _KEYED_RARE = {(n, f) for n in KEYED_SECTIONS for f in ("enabled", "daily_limit")}
 RARE_FIELDS: frozenset[tuple[str, str]] = frozenset({
-    ("search", "cache_enabled"), ("search", "max_results_per_source"), ("search", "stale_minutes"),
+    ("search", "cache_enabled"), ("search", "abbrev_enabled"), ("search", "max_results_per_source"),
+    ("search", "stale_minutes"),
     ("search", "per_session_running"), ("search", "per_session_queue"), ("search", "deep_width"),
     ("search", "subagent_sync_window_seconds"), ("search", "subagent_max_searches"),
     ("coexist", "extra_tools"), ("coexist", "ignore_tools"),

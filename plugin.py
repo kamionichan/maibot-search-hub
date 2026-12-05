@@ -36,6 +36,8 @@ from .hub.sources import (BaiduProvider, BochaProvider, LangSearchProvider, Brav
                           LinkupProvider, ParallelProvider, PerplexityProvider, QwenSearchProvider, SearxngProvider,
                           SerperProvider)
 from .hub.reader import BuiltinReader, ReadChain, excerpt, read_failure_reason
+from .hub.abbrev import AbbrevProvider, parse_terms as abbrev_terms, term_of as abbrev_term
+from .hub import abbrev as abbrev_mod
 from .hub.share import ShareReader
 from .hub.image import ImageInputError, fetch_message_image, fetch_url_image, prepare_image
 from .hub.image_exec import ImageExecutor, make_image_plan, run_image_cpu
@@ -253,7 +255,7 @@ def _canon_read_args(args: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-PLUGIN_VERSION = "0.6.3"
+PLUGIN_VERSION = "0.6.4"
 KEYED_SOURCES = ("langsearch", "bocha", "baidu", "qwen", "exa", "brave", "parallel", "linkup", "firecrawl", "serper", "perplexity")
 
 
@@ -383,6 +385,7 @@ class SearchHubPlugin(MaiBotPlugin):
         self.budget: Budget | None = None
         self._http: Http | None = None
         self._providers: list[Any] = []
+        self._abbrev_on = False                                   # D100/D106：模型填 abbr 时查拼音缩写词典
         self._image_providers: list[Any] = []
         self.ledger: Ledger | None = None
         self.jobs: JobManager | None = None
@@ -486,6 +489,14 @@ class SearchHubPlugin(MaiBotPlugin):
     async def on_config_update(self, scope: str, config_data: dict[str, Any], version: str) -> None:
         self._apply_config()
 
+    def _abbrev_allowed(self) -> bool:
+        """R75-05：缩写词典此刻是否允许外发（文字搜索总开关和词典开关都看当前配置）。"""
+        try:
+            cfg: HubConfig = self.config  # type: ignore[assignment]
+            return bool(cfg.search.allow_text_outbound and cfg.search.abbrev_enabled)
+        except Exception:  # noqa: BLE001
+            return False
+
     def _apply_config(self) -> None:
         cfg: HubConfig = self.config  # type: ignore[assignment]
         snap = cfg.model_dump()
@@ -514,6 +525,7 @@ class SearchHubPlugin(MaiBotPlugin):
         set_secrets(_configured_secrets(cfg))
         install_log_filter()
         self._providers = build_providers(cfg, self._http, self.ctx)
+        self._abbrev_on = bool(cfg.search.abbrev_enabled)
         self._image_providers = build_image_providers(cfg, self._http)
         for p in (*self._providers, *self._image_providers):
             info = getattr(p, "info", None)
@@ -533,7 +545,7 @@ class SearchHubPlugin(MaiBotPlugin):
         # F02：读取器用独立的、不保持连接的客户端（见 BuiltinReader 说明）
         builtin = BuiltinReader.create(proxy=cfg.search.proxy.strip(), timeout=cfg.read.timeout_seconds)
         self._builtin = builtin
-        share = ShareReader(self._http, links=cfg.read.share_api)
+        share = ShareReader(self._http, links=cfg.read.share_api, abbrev_on=cfg.search.abbrev_enabled)
         self._reader = ReadChain(self.ctx, builtin, use_host=cfg.read.use_host_fetch,
                                  use_fetch_url=cfg.read.use_fetch_url_plugin, share=share)
         co = cfg.coexist
@@ -755,6 +767,10 @@ class SearchHubPlugin(MaiBotPlugin):
             ToolParameterInfo(name="goal", param_type=ToolParamType.STRING, required=False, default="",
                               description=("可选：一句话写对方想弄清什么，例如“群友问 EDG 最近是不是要解散”。"
                                            "只用于核查结果是否答到点上，不会发给搜索服务")),
+            ToolParameterInfo(name="abbr", param_type=ToolParamType.STRING, required=False, default="",
+                              description=("可选：对方问某个拼音首字母缩写（如 yyds、xswl）是什么意思时，填这个缩写，多个用逗号隔开，"
+                                           "最多 3 个；人名、英文单词、网址、品牌名不要填。填了会另外查“能不能好好说话”缩写词库，"
+                                           "只发出这几个缩写")),
             ToolParameterInfo(name="provider", param_type=ToolParamType.STRING, required=False, default="",
                               description=("可选：点名来源（keenable / tavily / searxng / bocha / baidu / qwen / exa / brave / "
                                            "parallel / linkup / firecrawl / serper / perplexity / host_web）。"
@@ -765,8 +781,10 @@ class SearchHubPlugin(MaiBotPlugin):
         timeout_ms=60000,
     )
     async def search(self, query: str = "", depth: str = "normal", intent: str = "auto", freshness: str = "any",
-                     provider: str = "", image: str = "", image_index: Any = 0, goal: str = "", **kwargs: Any) -> dict:
+                     provider: str = "", image: str = "", image_index: Any = 0, goal: str = "", abbr: Any = "",
+                     **kwargs: Any) -> dict:
         kwargs["_goal"] = str(goal or "").strip()[:200]
+        kwargs["_abbr"] = abbrev_terms(abbr)
         res = await self._search_impl(query, depth, intent, freshness, provider, image, image_index, **kwargs)
         return self._fix_names(res)
 
@@ -811,6 +829,7 @@ class SearchHubPlugin(MaiBotPlugin):
         if intent == "news" and freshness == "any":
             freshness = "recent"
         goal = str(kwargs.pop("_goal", "") or "")
+        terms = list(kwargs.pop("_abbr", []) or []) if self._abbrev_on else []
         assert self.jobs and self.ledger
         session_id = grant.session_id
         window = cfg.search.subagent_sync_window_seconds if grant.caller == "subagent" else cfg.search.sync_window_seconds
@@ -826,16 +845,17 @@ class SearchHubPlugin(MaiBotPlugin):
             return {"success": False, "error": reason}
         if existing is not None:
             # 同一会话的工具是串行执行的，所以进行中的同名任务一定已归后台，结果会经 proactive 送回，不再同步返回
-            return {"success": True, "content": cards.merged_into(existing, grant.caller)}
+            return {"success": True, "content": cards.merged_into(existing, grant.caller) + cards.abbr_not_sent(terms, existing)}
         if not str(provider or "").strip() and depth != "deep":
             # D80：后台还在查同一个问题（换了说法、加了年份）时不再发起，等结果送回（正式实例 R6 实测：
             # 模型等了 5 秒就加上“2024”重搜，旧结果把新结果挤掉了）。点名来源或 deep 档视为有意补查，放行。
             same = next((j for j in self.jobs.active(session_id) if _similar_query(j.query, query)), None)
             if same is not None:
-                return {"success": True, "content": cards.duplicate_running(same, grant.caller)}
+                return {"success": True, "content": cards.duplicate_running(same, grant.caller) + cards.abbr_not_sent(terms, same)}
 
         provider = str(provider or "").strip()
-        cache_key = f"{nq}|{depth}|{intent}|{freshness}|{provider}"
+        # R77-03：没填缩写时键与 0.6.3 相同（升级后旧缓存照样能用）；填了才在后面加缩写
+        cache_key = f"{nq}|{depth}|{intent}|{freshness}|{provider}" + (f"|{','.join(terms)}" if terms else "")
         if cfg.search.cache_enabled and not provider:
             hit = self._cache_lookup(cache_key, freshness)
             if hit is not None:
@@ -851,13 +871,17 @@ class SearchHubPlugin(MaiBotPlugin):
         try:
             plan = make_plan(self._providers, self.health, depth=depth, provider=provider,
                              deep_width=cfg.search.deep_width, query=query, intent=intent, priority=priority,
-                             budget=self.budget)
+                             budget=self.budget,
+                             side=[AbbrevProvider(self._http, terms, self._abbrev_allowed)] if terms else [])
         except SourceError as err:
             return {"success": False, "error": f"搜索未能发出：{err.message}。这不代表网上没有相关内容。"}
         job = Job(self.ledger.next_job_id(), session_id, query, depth, intent, freshness, grant.caller, norm_query=nq)
         job.goal = goal
+        # R76-03：只记真正排进计划的缩写（点名来源、词典冷却时计划里没有词典，就不算这次在查）
+        job.abbr = [t for sp in plan.side for t in getattr(sp, "terms", [])]
         job.chat = self._chat_ctx.get(session_id, "") if grant.caller == "planner" else ""
-        job.cache_key = cache_key if cfg.search.cache_enabled and not provider else ""
+        # R76-04：带缩写的缓存键只在词典真的查完时才写（见 _on_job_finished）；计划里根本没有词典就不写
+        job.cache_key = cache_key if cfg.search.cache_enabled and not provider and (job.abbr or not terms) else ""
         executor = Executor(self.health, cfg.search.max_results_per_source, budget=self.budget)
         await self.jobs.start(job, plan, executor, window)
         burst = self._count_recent(session_id)
@@ -1135,7 +1159,11 @@ class SearchHubPlugin(MaiBotPlugin):
             return
         r = job.result
         key = getattr(job, "cache_key", "")
-        # 只缓存"完整且不缺"的结果：不足/部分失败的结果下次应该重新搜
+        # 只缓存"完整且不缺"的结果：不足/部分失败的结果下次应该重新搜。
+        # R76-04：带缩写的搜索，词典这次没有查成（中途关掉被跳过、查不通、被取消）时不缓存，免得之后同样的问题
+        # 直接拿缓存、再也不查词典
+        if key and job.abbr and not any(a.source == abbrev_mod.NAME and a.outcome == "ok" for a in (r.attempts if r else [])):
+            key = ""
         if key and r and job.status == "finished" and r.complete and r.results and not r.missing:
             payload = {"t": time.time(), "missing": r.missing, "used": r.used_sources,
                        "results": [{**m.__dict__, "families": sorted(m.families)} for m in r.results[:12]]}
@@ -1247,7 +1275,9 @@ class SearchHubPlugin(MaiBotPlugin):
         cfg: HubConfig = self.config  # type: ignore[assignment]
         focus = f"{job.query} {job.goal}".strip()
         reads = reads if reads is not None else {}
-        pool = [e for e in shown if not e.read and not verify.invalid_reason(e.title, e.snippet, None)]
+        # D100：缩写词典的条目摘要就是全部内容，不去“读原文”（读了也只是再查一次词库）
+        pool = [e for e in shown if not e.read and not verify.invalid_reason(e.title, e.snippet, None)
+                and not abbrev_term(e.url)]
         tries_left = n + self.READ_EXTRA
         good = 0
 
@@ -1427,6 +1457,10 @@ class SearchHubPlugin(MaiBotPlugin):
                 parts.append(f"冷却 {st['cooldown_s']}s（{st['reason']}）")
             tag = "付费额度" if p.info.paid else "免费"
             lines.append(f"- {p.info.label}（{tag}）：" + "，".join(parts))
+        if self._abbrev_on:
+            st = snap.get(abbrev_mod.NAME, {})
+            cd = f"，冷却 {st['cooldown_s']}s（{st['reason']}）" if st.get("cooldown_s") else ""
+            lines.append(f"- {abbrev_mod.LABEL}（免费，麦麦填了要查的缩写时才查）：成功 {st.get('ok', 0)} / 失败 {st.get('fail', 0)}{cd}")
         if self._image_providers:
             lines.append("以图搜：")
             for p in self._image_providers:

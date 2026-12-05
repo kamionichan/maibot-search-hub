@@ -16,6 +16,7 @@
 
 | 本插件文件 | 接口 | 说明 |
 |---|---|---|
+| `hub/abbrev.py` | “能不能好好说话” `lab.magiconch.com/api/nbnhhsh/guess` | [itorr/nbnhhsh](https://github.com/itorr/nbnhhsh)（Apache-2.0）的公开接口；只照它的用户脚本的请求格式调用，没有复制它的代码 |
 | `hub/share.py` | B 站 `api.bilibili.com/x/web-interface/view`、`x/tag/archive/tags`；X 官方 oEmbed `publish.x.com/oembed` | 公开、免登录的接口；只取公开展示的字段 |
 
 ## maibot-picimagesearch / picimagesearch-api MIT 许可原文

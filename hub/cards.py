@@ -14,7 +14,7 @@ MAX_CHARS = 2800
 SOURCE_LABEL = {"keenable": "Keenable", "tavily": "Tavily", "host_web": "MaiBot 联网", "searxng": "SearXNG",
                 "bocha": "博查", "langsearch": "LangSearch", "baidu": "百度", "qwen": "千问联网搜索", "exa": "Exa", "brave": "Brave",
                 "parallel": "Parallel", "linkup": "Linkup", "firecrawl": "Firecrawl", "serper": "Serper",
-                "perplexity": "Perplexity", "tracemoe": "trace.moe", "animetrace": "AnimeTrace",
+                "perplexity": "Perplexity", "nbnhhsh": "缩写词典", "tracemoe": "trace.moe", "animetrace": "AnimeTrace",
                 "saucenao": "SauceNAO", "img_yandex": "Yandex", "img_bing": "Bing", "img_baidu": "百度识图",
                 "serpapi_lens": "Google Lens（SerpApi）", "camofox_lens": "Google Lens（浏览器）",
                 "imgc_google_lens": "Google Lens（容器）", "imgc_tineye": "TinEye（容器）",
@@ -219,6 +219,18 @@ def backgrounded(job: Job, eta: str, caller: str) -> str:
             "如果你手上已经有能回答的资料（之前的搜索结果），就照常用它回答，这次只是补充核实，不必撤回已说的内容。")
 
 
+def abbr_not_sent(terms: list[str], job: Job) -> str:
+    """D110：合并到进行中的搜索时不另查缩写词典（R76 审查的候选版本里“合并时当场单独查”出了六处问题，整个去掉）。
+    R77-01/02/04：只要这次填了缩写就照实说“没有另查”，不按那次搜索的计划推断查没查（计划里有，执行时也可能被
+    开关跳过、被限流），也不给“再搜一次”的建议（和送回卡“不要为同一个问题继续搜索”冲突；点名来源、词典冷却时
+    再搜也不会查）。R78-01：送回卡只列排在前面的几条，词典查到了也可能没列出，所以不说“以送回结果为准”，
+    只说列出了就能引用、没列出不能当成词库里没有。"""
+    if not terms:
+        return ""
+    return (f"\n[缩写词典] 这次填的缩写（{'、'.join(terms)}）没有另查，只合并到了正在进行的搜索 {job.job_id}。"
+            "它送回的结果里列出了这个缩写的释义就可以引用；没列出不代表词库里没有。")
+
+
 def merged_into(job: Job, caller: str) -> str:
     return backgrounded(job, "稍后", caller).replace("已转为后台任务", "与正在进行的同一搜索合并")
 
@@ -292,6 +304,7 @@ TOOL_DESCRIPTION = (
     "普通和深度搜索会自动读排名靠前的原文，并核查每条结果是否回答了问题、时间对不对，结论写在结果里；"
     "需要更多正文细节时，用 read_source 读取对应的 S 编号。"
     "填 goal 写一句对方想弄清什么（例如“群友问 EDG 是不是要解散”），核查会更准；goal 不会发给搜索服务。"
+    "对方问某个拼音首字母缩写（如 yyds）是什么意思时，除了 query，再把这个缩写填进 abbr，会另外查缩写词库。"
     "对方要你发一张某某的图片时，用 intent=find_image、query 写要找的图（例如“Steam Deck”“芙宁娜”），"
     "插件会找几张图交给你挑着发；不要说自己发不了图。"
     "以图搜图：把图片所在消息的编号填进 image（多张图时用 image_index 指定第几张，从 0 开始），"

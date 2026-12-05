@@ -21,7 +21,7 @@ import inspect
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from .budget import Budget, SearchBudget
 from .health import Health
@@ -41,7 +41,11 @@ ORDER_DISCUSSION = ("qwen", "baidu", "keenable", "exa", "searxng", "tavily", "br
                     "linkup", "firecrawl", "perplexity", "bocha", "langsearch", "host_web")
 DEFAULT_WEIGHT = {"langsearch": 1.0, "keenable": 1.0, "tavily": 0.9, "host_web": 0.9, "bocha": 1.0, "baidu": 1.0, "exa": 1.0,
                   "brave": 1.0, "parallel": 0.95, "serper": 1.0, "linkup": 0.9, "firecrawl": 0.85,
-                  "perplexity": 0.95, "searxng": 0.9, "qwen": 0.9}
+                  "perplexity": 0.95, "searxng": 0.9, "qwen": 0.9,
+                  # D100：缩写词典只在问题像在问缩写时才查，查到的往往就是要找的；排在最前，交给核查判断
+                  "nbnhhsh": 1.2}
+SIDE_WAIT = 6.0     # 主来源查完后，最多再等附带查询几秒
+SIDE_CLOSE = 1.0    # 停掉附带查询后，最多等它收尾几秒（关连接）；再没结束的交给 tails
 
 _CJK = re.compile(r"[\u4e00-\u9fff]")
 
@@ -78,6 +82,8 @@ class Plan:
     primary: list[Provider]
     hedge_pool: list[Provider] = field(default_factory=list)
     skipped: list[tuple[str, str]] = field(default_factory=list)   # (来源, 原因)：额度等
+    # D100：附带查询（拼音缩写词典）。和主来源同时发出，结果并进列表；不参与排序、对冲，也不算进“结果够不够”
+    side: list[Provider] = field(default_factory=list)
 
 
 def _order(query: str, intent: str, priority: list[str]) -> list[str]:
@@ -91,7 +97,17 @@ def _order(query: str, intent: str, priority: list[str]) -> list[str]:
 
 def make_plan(providers: list[Provider], health: Health, *, depth: str, provider: str = "",
               deep_width: int = 3, query: str = "", intent: str = "auto", priority: list[str] | None = None,
-              budget: Budget | None = None) -> Plan:
+              budget: Budget | None = None, side: list[Any] | None = None) -> Plan:
+    plan = _make_plan(providers, health, depth=depth, provider=provider, deep_width=deep_width, query=query,
+                      intent=intent, priority=priority, budget=budget)
+    if not provider:      # 点名来源时只查点名的，不附带。side 由调用方按模型填的 abbr 决定（D106）
+        plan.side = [p for p in (side or []) if health.available(p.info.name)]
+    return plan
+
+
+def _make_plan(providers: list[Provider], health: Health, *, depth: str, provider: str = "",
+               deep_width: int = 3, query: str = "", intent: str = "auto", priority: list[str] | None = None,
+               budget: Budget | None = None) -> Plan:
     skipped: list[tuple[str, str]] = []
     agent_ok = depth == "deep" or intent == "discussion"
     usable = []
@@ -146,6 +162,9 @@ class Executor:
         self._snapshot: Any = None
         # 搜索已结束但还没返回的请求（D36：不取消已发出的请求）。JobManager 卸载时统一收尾，不再无人管理。
         self.tails: set[asyncio.Task] = set()
+        self._side_attempts: list[Attempt] = []
+        # D106（R74-03）：插件卸载开始后不再发起任何新请求（重试、对冲、补搜）。JobManager.start 接上它的状态
+        self.stopping: Callable[[], bool] = lambda: False
 
     def partial(self) -> RunResult | None:
         """当前已拿到的结果（标为不完整）。还没有任何结果时返回 None。"""
@@ -158,8 +177,18 @@ class Executor:
         return await p.search(query, max_results=self.max_results)
 
     async def _call(self, p: Provider, query: str, attempts: list[Attempt]) -> list[Hit]:
-        """单个来源调用。not_sent 时同一来源重发 1 次；其余不重发。付费调用先过预算（D42）。"""
+        """单个来源调用。not_sent 时同一来源重发 1 次；其余不重发。付费调用先过预算（D42）。
+        插件正在卸载时不发（D106：包括等 1 秒后的那次重发）；来源有 allowed() 且当前为假时也不发（R75-05）。
+        这两项检查到真正发出请求之间没有 await。"""
+        allowed = getattr(p, "allowed", None)
         for retry in range(2):
+            if self.stopping():
+                attempts.append(Attempt(p.info.name, time.monotonic(), outcome="skipped", note="插件正在卸载"))
+                raise SourceError(Outcome.NOT_SENT, "插件正在卸载，不再发起新请求", unavailable=True)
+            if callable(allowed) and not allowed():
+                # R75-05：来源自带的外发许可（缩写词典的开关）在发出前、每次重试前都看当前值
+                attempts.append(Attempt(p.info.name, time.monotonic(), outcome="skipped", note="管理员已关闭"))
+                raise SourceError(Outcome.NOT_SENT, "管理员已关闭这个来源", unavailable=True)
             if self.budget is not None and self._sb is not None:
                 ok, why = self.budget.allows(p.info, self._sb)
                 if not ok:
@@ -198,11 +227,52 @@ class Executor:
         raise SourceError(Outcome.UNKNOWN, "unreachable")  # pragma: no cover
 
     async def run(self, plan: Plan, query: str, *, freshness: str = "any", intent: str = "auto") -> RunResult:
+        self._side_attempts: list[Attempt] = []
+        side = [asyncio.create_task(self._side_one(p, query)) for p in plan.side]
+        try:
+            return await self._run(plan, query, freshness=freshness, intent=intent, side=side)
+        finally:
+            await self._stop_side(side)
+
+    async def _stop_side(self, side: list[asyncio.Task]) -> None:
+        """搜索结束（正常、超时或取消）时停掉还没返回的附带查询（免费接口，不涉及计费；和 D36 的付费主来源不同）。
+        R71-05 / R72-06：先把它们的 attempt 标成 cancelled、交给 tails（JobManager 托管，卸载时收尾），再取消
+        （已经在取消中的不再取消，R75-04），最后最多等 SIDE_CLOSE 秒让连接关掉。等的时候被总时限或卸载打断也不会漏托管，trace 里也不会留下 pending。"""
+        pending = [t for t in side if not t.done()]
+        if not pending:
+            return
+        now = time.monotonic()
+        for a in self._side_attempts:
+            if a.outcome == "pending":
+                a.outcome, a.note, a.seconds = "cancelled", "主搜索已结束，不再等", now - a.started
+        for t in pending:
+            self.tails.add(t)
+            t.add_done_callback(self._tail_done)
+            if not t.cancelling():   # R75-04：Host 卸载时已先取消、正在关连接的，不再取消一次把收尾打断
+                t.cancel()
+        await asyncio.wait(pending, timeout=SIDE_CLOSE)
+
+    async def _side_one(self, p: Provider, query: str) -> tuple[Provider, list[Hit] | SourceError]:
+        # R71-05：直接记进 _side_attempts（发出时就登记），不等返回；超时、取消时也留在 trace 里
+        try:
+            hits = await self._call(p, query, self._side_attempts)
+            return p, hits
+        except SourceError as e:
+            return p, e
+        except asyncio.CancelledError:
+            for a in self._side_attempts:          # _stop_side 已标过；被别处（卸载）取消时这里补标
+                if a.source == p.info.name and a.outcome == "pending":
+                    a.outcome = "cancelled"
+            raise
+
+    async def _run(self, plan: Plan, query: str, *, freshness: str, intent: str,
+                   side: list[asyncio.Task]) -> RunResult:
         self._freshness = freshness
         if self.budget is not None:
             self._sb = self.budget.for_search(plan.depth)
         attempts: list[Attempt] = [Attempt(n, time.monotonic(), outcome="skipped", note=why) for n, why in plan.skipped]
         batches: list[tuple[str, str, float, list[Hit]]] = []
+        side_batches: list[tuple[str, str, float, list[Hit]]] = []
         errors: list[SourceError] = []
         used: list[str] = []
 
@@ -210,18 +280,40 @@ class Executor:
             batches.append((p.info.name, p.info.family, DEFAULT_WEIGHT.get(p.info.name, 0.8), hits))
             used.append(p.info.name)
 
+        def take_side() -> None:
+            """已经返回的附带查询并进来（只并一次）。失败的不算进 errors：附带查询失败不让卡片写“部分来源失败”。"""
+            for t in side:
+                if t.done() and not t.cancelled() and not getattr(t, "_hub_taken", False):
+                    t._hub_taken = True  # type: ignore[attr-defined]
+                    p, res = t.result()
+                    if isinstance(res, list) and res:
+                        side_batches.append((p.info.name, p.info.family, DEFAULT_WEIGHT.get(p.info.name, 0.8), res))
+                        used.append(p.info.name)
+
         def current() -> tuple[list[Merged], list[str]]:
-            merged = rrf_merge(batches)
-            return merged, judge(query, merged, depth=plan.depth, freshness=freshness, intent=intent)
+            take_side()
+            merged = rrf_merge(batches + side_batches)
+            # 够不够只看主来源（D100）：词典只给缩写候选，不能让它把“该再查一个来源”判成“够了”
+            main = rrf_merge(batches) if side_batches else merged
+            return merged, judge(query, main, depth=plan.depth, freshness=freshness, intent=intent)
 
         def snapshot() -> RunResult | None:
-            if not used and not errors:
+            take_side()
+            # R72-05：一个结果都没有、但已经发出过请求（词典查到空、主来源还在跑）时也要留下 attempts，trace 里看得到
+            if not used and not errors and not attempts and not self._side_attempts:
                 return None
-            r = self._finish(current, list(attempts), list(used), list(errors))
+            r = self._finish(current, list(attempts) + list(self._side_attempts), list(used), list(errors))
             r.complete = False
             return r
 
         self._snapshot = snapshot
+
+        async def finish() -> RunResult:
+            pending = [t for t in side if not t.done()]
+            if pending:
+                await asyncio.wait(pending, timeout=SIDE_WAIT)
+            take_side()
+            return self._finish(current, attempts + self._side_attempts, used, errors)
 
         if plan.depth == "deep":
             # F05：每个来源一返回就登记，总时限到了也不会丢掉已返回的来源
@@ -245,7 +337,7 @@ class Executor:
                         if e.unavailable:
                             continue
                         break
-            return self._finish(current, attempts, used, errors)
+            return await finish()
 
         if plan.depth == "quick":
             for p in [*plan.primary, *[h for h in plan.hedge_pool if not h.info.extra.get("agent")]][:2]:
@@ -254,7 +346,7 @@ class Executor:
                     break
                 except SourceError as e:
                     errors.append(e)
-            return self._finish(current, attempts, used, errors)
+            return await finish()
 
         # normal：主源 + 对冲（最多 2 次升级）
         primary = plan.primary[0]
@@ -302,7 +394,7 @@ class Executor:
                 # D36：不取消已发出的请求（可能已计费）；结果到达后只用于健康统计。交给 JobManager 托管（F05）
                 self.tails.add(t)
                 t.add_done_callback(self._tail_done)
-        return self._finish(current, attempts, used, errors)
+        return await finish()
 
     def _tail_done(self, t: asyncio.Task) -> None:
         self.tails.discard(t)
